@@ -37,8 +37,8 @@ export function recallAll(engine, query, opts = {}) {
   const idf = engine.makeIdf(tokens, entries, topics, alias)
 
   // 卡：正文打分 + 索引关键词通道
-  // 关键词来自 topics.index.md（人工维护）。正文里不长出现的元词（角色卡 / 立绘 / 设定 / 剧情）
-  // 靠这里进卡组——这是 11-29「角色卡问不出 claude-gpt 8 张卡」的修法。
+  // 关键词来自 topics.index.md（人工维护）。正文里不常出现的元词（部署 / 发布 / 配置 / 流程）
+  // 靠这里进卡组——否则「明明卡里写了却搜不到」。
   // 关键词索引抽到 engine.buildKeywordIndex，memory_search 共用同一套（P1-2）。
   const kwIndex = typeof engine.buildKeywordIndex === 'function' ? engine.buildKeywordIndex() : null
   const kwCache = new Map()
