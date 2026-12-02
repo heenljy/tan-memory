@@ -1,0 +1,7 @@
+node_modules/
+.build/
+test/fixtures/**/.*.tmp
+*.log
+.DS_Store
+# 插件打包时生成的引擎副本（由 pack.sh 在临时目录生成，不进版本库）
+dsh-plugin/vendor/

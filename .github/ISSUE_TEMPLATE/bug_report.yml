@@ -1,0 +1,92 @@
+name: Bug report
+description: Something doesn't work — install, MCP connection, search, or data.
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. Two things first:
+
+        1. Please read [docs/TROUBLESHOOTING.md](https://github.com/heenljy/tan-memory/blob/main/docs/TROUBLESHOOTING.md) — the most common failures are covered there with a fix.
+        2. **Never paste real memory content.** Path structure is fine; your notes, names or credentials are not.
+
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Which form are you running?
+      description: The four entry points share one engine but differ in what they can do.
+      options:
+        - MCP server (npx -y tan-memory mcp)
+        - JavaScript library (mount)
+        - CLI (bin/tan-memory.js)
+        - DSH desktop plugin (tan-memory-dsh)
+        - DSH Android plugin (dsh-memory)
+        - Other / not sure
+    validations:
+      required: true
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you expected, and what actually happened.
+      placeholder: |
+        I ran `npx -y tan-memory mcp` from Claude Desktop and the client said "no tools".
+        I expected the 14 memory tools to show up.
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostic output
+      description: |
+        The three commands below answer most questions. Paste their output (redact any private paths if you must).
+      value: |
+        ```
+        $ node -v
+        $ npm ls tan-memory
+        $ npx -y tan-memory paths
+        ```
+      render: shell
+    validations:
+      required: true
+
+  - type: input
+    id: client
+    attributes:
+      label: Client and version
+      description: e.g. Claude Desktop 0.9.3 / Cursor 0.44 / DSH 1.0.25
+    validations:
+      required: true
+
+  - type: input
+    id: os
+    attributes:
+      label: OS
+      description: e.g. Windows 11 23H2, macOS 15.2, Ubuntu 24.04, Android 14
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / error output
+      description: |
+        Server logs go to **stderr** as `[tan-memory] ...`. If you see them on stdout, say so — that is itself a bug.
+      render: shell
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: Confirmation
+      options:
+        - label: I read docs/TROUBLESHOOTING.md and this is not covered there.
+          required: true
+        - label: I checked that I am on the latest version (`npm view tan-memory version`).
+          required: true
+        - label: I have not pasted real memory content or credentials above.
+          required: true

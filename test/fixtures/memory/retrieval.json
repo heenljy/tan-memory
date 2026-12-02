@@ -1,0 +1,9 @@
+{
+  "searchV2": true,
+  "routeNotKeys": true,
+  "routeCooldown": 3,
+  "routeSticky": 2,
+  "routeFallback": true,
+  "routeBudget": { "capChars": 800, "ratio": 0.15 },
+  "globalNotKeys": ["天气", "吃饭"]
+}

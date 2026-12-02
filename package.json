@@ -1,0 +1,57 @@
+{
+  "name": "tan-memory",
+  "version": "0.4.0",
+  "mcpName": "io.github.heenljy/tan-memory",
+  "description": "Local, auditable long-term memory for AI agents: every fact traces back to the sentence it came from. Plain Markdown/JSONL, zero-dependency core; runs as a library, an MCP server, a CLI, or a host plugin.",
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "main": "src/engine.js",
+  "exports": {
+    ".": "./src/engine.js",
+    "./dsh": "./adapters/dsh.js",
+    "./mcp": "./adapters/mcp.js",
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "tan-memory": "bin/tan-memory.js"
+  },
+  "files": [
+    "src/",
+    "adapters/",
+    "bin/",
+    "docs/",
+    "examples/",
+    "server.json",
+    "README.md",
+    "README.en.md",
+    "LICENSE",
+    "NOTICE.md"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "smoke": "node examples/smoke.mjs",
+    "mcp": "node adapters/mcp.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": [
+    "memory",
+    "long-term-memory",
+    "agent",
+    "llm",
+    "mcp",
+    "local-first",
+    "markdown",
+    "zero-dependency"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/heenljy/tan-memory.git"
+  },
+  "homepage": "https://github.com/heenljy/tan-memory",
+  "bugs": {
+    "url": "https://github.com/heenljy/tan-memory/issues"
+  },
+  "author": "heenljy (https://github.com/heenljy)"
+}

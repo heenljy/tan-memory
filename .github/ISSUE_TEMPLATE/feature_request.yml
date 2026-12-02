@@ -1,0 +1,60 @@
+name: Feature request
+description: Suggest a capability, a host integration, or a provider.
+title: "[feat] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Before filing: check the "Known limitations" section of the README. Several gaps are
+        documented on purpose (no archive integrity check, only the DSH session format is
+        supported, single-process routing state).
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Retrieval / ranking
+        - Topic-card routing
+        - Session archive / a new provider
+        - A host integration (MCP client, plugin, CLI)
+        - Storage format / migration
+        - Docs
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve
+      description: Describe the situation, not the implementation. What are you unable to do today?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you have in mind
+      description: Optional. A sketch is enough — interface, data shape, or behaviour.
+    validations:
+      required: false
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Workarounds you tried
+      description: Including "none" is a valid answer.
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: Scope check
+      options:
+        - label: This does not require a third-party runtime dependency in the core engine (the core is intentionally zero-dependency).
+          required: false
+        - label: I understand the project is AGPL-3.0-only, and contributions are accepted under the same license.
+          required: true
