@@ -4,7 +4,7 @@ import path from 'node:path'
 import os from 'node:os'
 import crypto from 'node:crypto'
 import { fileURLToPath } from 'node:url'
-import { zstdDecompressSync } from 'node:zlib'
+import zlib from 'node:zlib'
 
 /**
  * tan-memory —— 可移植的长期记忆引擎
@@ -101,12 +101,8 @@ const ALIAS_WEIGHT = 0.65
 
 /** sdk / acp 组合下没有 webServer 服务，管理页改由插件自带的小 HTTP 服务提供。 */
 const FALLBACK_PORT = Number(process.env.DSH_MEMORY_PORT) || 37346
-const FALLBACK_ENABLED = process.env.DSH_MEMORY_HTTP !== '0'
 
 const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url))
-
-/** 宿主可以关掉管理页与回环 HTTP（MCP/CLI 场景）。 */
-let httpEnabled = true
 
 /**
  * 管理页查找顺序：
@@ -143,7 +139,7 @@ function exportTargetDir(spec) {
 }
 
 /** 递归读取目录下的文本文件，返回 [{name, content}]；供完整版导出使用。 */
-function readDirBundle(dir) {
+function readDirBundle(dir, includeArchiveIndex = false) {
   const files = []
   if (!dir || !fs.existsSync(dir)) return files
   const allowed = /\.(md|txt|json|log|jsonl)$/i
@@ -154,7 +150,7 @@ function readDirBundle(dir) {
     for (const ent of entries) {
       const rel = base ? base + '/' + ent.name : ent.name
       if (ent.isDirectory()) { walk(rel); continue }
-      if (!ent.isFile() || !allowed.test(ent.name)) continue
+      if (!ent.isFile() || !(allowed.test(ent.name) || (includeArchiveIndex && rel === '_index.tsv'))) continue
       try { files.push({ name: rel, content: fs.readFileSync(path.join(dir, rel), 'utf8') }) } catch { /* 跳过不可读文件 */ }
     }
   }
@@ -175,10 +171,12 @@ const L1_TEMPLATE = `# 核心记忆
 
 function ensureStore() {
   fs.mkdirSync(DIR, { recursive: true })
-  recoverImport()
-  fs.mkdirSync(TOPICS_DIR, { recursive: true })
-  if (!fs.existsSync(L1_PATH)) fs.writeFileSync(L1_PATH, L1_TEMPLATE, 'utf8')
-  if (!fs.existsSync(ENTRIES_PATH)) fs.writeFileSync(ENTRIES_PATH, '', 'utf8')
+  withEntriesLock(() => {
+    recoverImport()
+    fs.mkdirSync(TOPICS_DIR, { recursive: true })
+    if (!fs.existsSync(L1_PATH)) fs.writeFileSync(L1_PATH, L1_TEMPLATE, 'utf8')
+    fs.closeSync(fs.openSync(ENTRIES_PATH, 'a'))
+  })
 }
 
 function validId(id) {
@@ -383,11 +381,23 @@ function syncIndexCards() {
   const topicCards = new Map() // 'domainKey/topicTitle' -> [id]
   const allCardIds = new Set()
   const inboxCards = []
-  for (const t of listTopics()) {
+  const legacyRoutes = new Map()
+  for (const domain of parsed.domains) {
+    const key = String(domain.label).split('·')[0].trim()
+    for (const topic of domain.topics) {
+      for (const id of topic.cards) {
+        if (!legacyRoutes.has(id)) legacyRoutes.set(id, [])
+        legacyRoutes.get(id).push(key + '/' + topic.title)
+      }
+    }
+  }
+  for (const t of listTopics(true)) {
     if (String(t.superseded_by || '').trim()) continue
     allCardIds.add(t.id)
     let placed = false
-    for (const route of Array.isArray(t.routes) ? t.routes : []) {
+    // Older cards stored their assignments exclusively in topics.index.md.
+    const routes = Object.hasOwn(t.metadata, 'routes') ? t.routes : legacyRoutes.get(t.id) || []
+    for (const route of routes) {
       const seg = String(route || '').split('/')
       const dk = (seg.shift() || '').trim()
       const title = seg.join('/').trim()
@@ -401,7 +411,7 @@ function syncIndexCards() {
     }
     if (!placed) inboxCards.push(t.id)
   }
-  if (inboxCards.length) topicCards.set('inbox/待归类', inboxCards)
+  if (inboxCards.length) topicCards.set('inbox/待归类', [...(topicCards.get('inbox/待归类') || []), ...inboxCards])
 
   const out = []
   let domainKey = null
@@ -817,6 +827,24 @@ const ROUTE_INDEX_FILE = 'topics.index.md'
 const ALL_IMPORT_TARGETS = [...IMPORT_TARGETS, ROUTE_INDEX_FILE,
   'journal', 'reminders.md', 'archive', 'aliases.json', 'retrieval.json', 'entities.json']
 
+// Older full backups kept the transcripts and manifest but omitted _index.tsv.
+function restoreLegacyArchiveIndex(dir, files) {
+  const manifestFile = files.find(f => f.name === 'sync-manifest.json')
+  let manifest
+  try { manifest = JSON.parse(manifestFile?.content || '{}') } catch { /* derive from text */ }
+  const rows = []
+  for (const { name, content } of files) {
+    if (!/^[a-f0-9-]{8,64}\.txt$/i.test(name)) continue
+    const id = name.slice(0, -4)
+    const meta = manifest?.[id] || {}
+    const marks = parseMessageMarks(content)
+    const title = meta.title || content.split('\n', 1)[0].replace(/^#\s*/, '') || id
+    rows.push([id, marks.length || Number(meta.messages) || 0, content.length,
+      meta.updated || marks.at(-1)?.ts || '', String(title).replace(/[\t\r\n]/g, ' ')].join('\t'))
+  }
+  if (rows.length) fs.writeFileSync(path.join(dir, '_index.tsv'), rows.join('\n') + '\n', 'utf8')
+}
+
 function validateBundle(b) {
   if (b.routeIndex !== undefined && typeof b.routeIndex !== 'string') throw new Error('invalid route index')
   if (typeof b.l1 !== 'string' || !Array.isArray(b.entries) || !Array.isArray(b.topics)) {
@@ -849,8 +877,9 @@ function validateBundle(b) {
   const checkFiles = (files, label) => {
     if (!Array.isArray(files)) throw new Error('invalid ' + label)
     for (const f of files) {
-      if (!f || typeof f.name !== 'string' || typeof f.content !== 'string' || !f.name.trim()
-        || f.name.startsWith('/') || f.name.split('/').some((seg) => seg === '..' || seg === '')) {
+      if (!f || typeof f.name !== 'string' || typeof f.content !== 'string'
+        || f.name.split('/').some(seg => !seg || /[<>:"\\|?*\x00-\x1f]|[. ]$/.test(seg)
+          || /^(?:con|prn|aux|nul|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(seg))) {
         throw new Error('invalid ' + label + ' file')
       }
     }
@@ -927,14 +956,24 @@ function importBundle(bundle) {
     }
 
     const writeTree = (root, files) => {
+      const base = path.resolve(stage, 'new', root)
+      fs.mkdirSync(base, { recursive: true })
       for (const f of files) {
-        const out = path.join(stage, 'new', root, f.name)
+        const out = path.resolve(base, f.name)
+        if (!isDescendant(base, out)) throw new Error('invalid ' + root + ' file')
         fs.mkdirSync(path.dirname(out), { recursive: true })
         fs.writeFileSync(out, f.content, 'utf8')
       }
     }
     if (bundle.journal !== undefined) writeTree('journal', bundle.journal.files)
-    if (bundle.archive !== undefined) writeTree('archive', bundle.archive.files)
+    if (bundle.archive !== undefined) {
+      const files = bundle.archive.files
+      // Only a manifest produced by this device may authorize deletion on this device.
+      writeTree('archive', files.filter(f => f.name.toLowerCase() !== 'sync-manifest.json'))
+      if (!files.some(f => f.name === '_index.tsv')) {
+        restoreLegacyArchiveIndex(path.join(stage, 'new', 'archive'), files)
+      }
+    }
     if (bundle.reminders !== undefined) fs.writeFileSync(path.join(stage, 'new', 'reminders.md'), bundle.reminders, 'utf8')
     if (bundle.config !== undefined) {
       for (const [key, name] of CONFIG_FILES) {
@@ -958,6 +997,11 @@ function importBundle(bundle) {
     }
     fs.unlinkSync(IMPORT_JOURNAL) // Commit point; later cleanup must not roll back.
     routeIndexCache.value = null
+    if (bundle.archive !== undefined) {
+      DOC_CACHE.clear()
+      DF_CACHE.df.clear()
+      UNIGRAM = null
+    }
     return backup
   } catch (error) {
     if (fs.existsSync(IMPORT_JOURNAL)) recoverImport()
@@ -1013,8 +1057,48 @@ function readEntries() {
     .map((e) => (e.updated_at ? e : { ...e, updated_at: e.created_at || e.deleted_at || '' }))
 }
 
+// A filesystem bakery lock: publish intent before choosing a ticket. Concurrent
+// equal tickets are ordered by their unique suffix. Each process only releases
+// its own files; a killed process's uniquely named tickets can be safely reaped.
+const lockSleep = new Int32Array(new SharedArrayBuffer(4))
+function withEntriesLock(action) {
+  const dir = path.join(DIR, '.entry-locks')
+  fs.mkdirSync(dir, { recursive: true })
+  const owner = process.pid + '-' + crypto.randomUUID()
+  const choosing = path.join(dir, '0.' + owner)
+  let ticket
+  fs.writeFileSync(choosing, '', { flag: 'wx' })
+  try {
+    const tickets = fs.readdirSync(dir).map(name => Number(name.split('.')[0]) || 0)
+    const number = tickets.reduce((max, n) => Math.max(max, n), 0) + 1
+    ticket = path.join(dir, number + '.' + owner)
+    fs.writeFileSync(ticket, '', { flag: 'wx' })
+    fs.unlinkSync(choosing)
+    const deadline = Date.now() + 30000
+    for (;;) {
+      const blocked = fs.readdirSync(dir).some(name => {
+        const [order, other] = name.split('.')
+        if (!other || other === owner || Number(order) > number || (Number(order) === number && other > owner)) return false
+        try { process.kill(Number(other.split('-')[0]), 0) } catch (error) {
+          if (error.code === 'ESRCH') {
+            fs.rmSync(path.join(dir, name), { force: true })
+            return false
+          }
+        }
+        return true
+      })
+      if (!blocked) return action()
+      if (Date.now() >= deadline) throw new Error('memory store writer lock timed out: ' + dir)
+      Atomics.wait(lockSleep, 0, 0, 5)
+    }
+  } finally {
+    fs.rmSync(choosing, { force: true })
+    if (ticket) fs.rmSync(ticket, { force: true })
+  }
+}
+
 function appendEntry(entry) {
-  fs.appendFileSync(ENTRIES_PATH, JSON.stringify(entry) + '\n', 'utf8')
+  withEntriesLock(() => fs.appendFileSync(ENTRIES_PATH, JSON.stringify(entry) + '\n', 'utf8'))
 }
 
 /**
@@ -1030,8 +1114,11 @@ const CONTENT_KEYS = ['text', 'kind', 'scope', 'importance', 'state', 'locked', 
  */
 function updateEntries(updates) {
   if (!Array.isArray(updates) || !updates.length) return
-  let raw = ''
-  try { raw = fs.readFileSync(ENTRIES_PATH, 'utf8') } catch { return }
+  return withEntriesLock(() => rewriteEntries(updates))
+}
+
+function rewriteEntries(updates, incrementRefs = false) {
+  const raw = fs.readFileSync(ENTRIES_PATH, 'utf8')
   const byId = new Map()
   const order = []
   const lastLive = new Map()
@@ -1047,8 +1134,9 @@ function updateEntries(updates) {
   let changed = false
   for (const update of updates) {
     const prev = byId.get(update.id)
-    if (!prev) continue
+    if (!prev || prev.deleted) continue
     const next = { ...prev, ...update }
+    if (incrementRefs) next.refs = (Number(prev.refs) || 0) + 1
     // 只认内容字段：updateEntries 当前唯一用途是 refs 累加（检索命中）。
     // 无条件刷新会让「每搜一次，所有命中条目都变成刚改过」，导出/合并时误判谁更新。
     if (CONTENT_KEYS.some((key) => key in update)) next.updated_at = new Date().toISOString()
@@ -1061,21 +1149,18 @@ function updateEntries(updates) {
     return row.deleted && lastLive.has(id) ? [lastLive.get(id), row] : [row]
   }).map(row => JSON.stringify(row)).join('\n')
   const text = next ? next + '\n' : ''
-  if (!changed && text === raw) return
+  const counts = { before: raw.split('\n').filter(Boolean).length, after: text.split('\n').filter(Boolean).length }
+  if (!changed && text === raw) return counts
   // .tmp + rename：直接 writeFileSync 原文件会在进程被杀时留下半份（审查项 B1）。
   const tmp = ENTRIES_PATH + '.tmp'
   fs.writeFileSync(tmp, text, 'utf8')
   fs.renameSync(tmp, ENTRIES_PATH)
+  return counts
 }
 
 /** 活动条目保留最新版，可恢复的删除条目保留正文与删除标记。 */
 function compactEntries() {
-  let raw = ''
-  try { raw = fs.readFileSync(ENTRIES_PATH, 'utf8') } catch { return { before: 0, after: 0 } }
-  const before = raw.split('\n').filter(Boolean).length
-  updateEntries([{ id: '__noop__' }])
-  const after = fs.readFileSync(ENTRIES_PATH, 'utf8').split('\n').filter(Boolean).length
-  return { before, after }
+  return withEntriesLock(() => rewriteEntries([]))
 }
 
 const CJK_RE = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff\u31f0-\u31ff\uac00-\ud7af]+/g
@@ -1212,7 +1297,7 @@ function readZstdFrames(buf) {
   for (let k = 0; k < positions.length; k++) {
     const start = positions[k]
     const end = k + 1 < positions.length ? positions[k + 1] : buf.length
-    try { out += zstdDecompressSync(buf.subarray(start, end)).toString('utf8') } catch { /* 跳过坏帧 */ }
+    try { out += zlib.zstdDecompressSync(buf.subarray(start, end)).toString('utf8') } catch { /* 跳过坏帧 */ }
   }
   return out
 }
@@ -1278,6 +1363,11 @@ function syncSessions(force) {
     log('sync aborted: 会话目录扫描不完整或为空，保留原归档')
     return { synced: 0, skipped: 0, removed: 0, total: 0, aborted: true }
   }
+  if (sources.size && typeof zlib.zstdDecompressSync !== 'function') {
+    const reason = '当前 Node.js 缺少 zstd 解压支持，无法同步 DSH 会话。'
+    log(reason)
+    return { synced: 0, skipped: 0, removed: 0, total: sources.size, aborted: true, reason }
+  }
   for (const [id, file] of sources) {
     try {
       const st = fs.statSync(file)
@@ -1294,11 +1384,16 @@ function syncSessions(force) {
     }
   }
   // 用户已删除的会话：源文件消失 → 从 archive 删除
-  let removed = 0
-  for (const id of Object.keys(manifest)) {
+  const removedIds = []
+  for (const [id, prev] of Object.entries(manifest)) {
     if (sources.has(id)) continue
-    try { fs.rmSync(path.join(ARCHIVE_DIR, id + '.txt'), { force: true }) } catch { /* 忽略 */ }
-    removed += 1
+    // Old imports may already have installed a different device's manifest.
+    // Only a record pointing into this local source tree is a deletion baseline.
+    const file = archivePath(id)
+    if (!file || typeof prev?.file !== 'string' || !path.isAbsolute(prev.file)
+      || !isDescendant(path.resolve(SESSIONS_DIR), prev.file)) continue
+    fs.rmSync(file, { force: true })
+    removedIds.push(id)
   }
   // 重建 index：旧导出行 + 同步行
   const rows = new Map()
@@ -1320,9 +1415,7 @@ function syncSessions(force) {
   // 已删除的会话：manifest 里有、源文件已消失 → 索引行也要删。
   // 原条件多写了一个 !rows.has(id)，而第 1 步已把旧索引全部放进 rows，
   // 这个条件恒为 false，删除永不执行——文件删了、索引留着，越积越多孤儿行。
-  for (const id of Object.keys(manifest)) {
-    if (!sources.has(id)) rows.delete(id)
-  }
+  for (const id of removedIds) rows.delete(id)
   fs.writeFileSync(path.join(ARCHIVE_DIR, '_index.tsv'), [...rows.values()].join('\n') + '\n', 'utf8')
   fs.writeFileSync(SYNC_MANIFEST, JSON.stringify(next, null, 1), 'utf8')
   DOC_CACHE.clear()
@@ -1335,7 +1428,7 @@ function syncSessions(force) {
   } catch (err) {
     log('unigram rebuild failed: ' + String(err && err.message))
   }
-  return { synced, skipped, removed, total: sources.size, unigram }
+  return { synced, skipped, removed: removedIds.length, total: sources.size, unigram }
 }
 
 function readArchiveIndex() {
@@ -2197,14 +2290,14 @@ function publishAllSections() {
   for (const member of management.members) member.publish()
 }
 function reconcileManagement() {
-  if (!httpEnabled) return
-  const web = [...management.members].find(m => m.web)?.web || null
-  if (!management.members.size || (web && web !== management.web)) {
+  const enabled = [...management.members].filter(member => member.useHttp)
+  const web = enabled.find(member => member.web)?.web || null
+  if (!enabled.length || (web && web !== management.web)) {
     if (management.close) management.close()
     management.close = null
     management.web = null
   }
-  if (web || !management.members.size) {
+  if (web || !enabled.length) {
     clearTimeout(management.timer)
     management.timer = null
   }
@@ -2216,10 +2309,10 @@ function reconcileManagement() {
     management.close = null
     management.web = null
   }
-  if (management.members.size && !web && !management.close && !management.timer && FALLBACK_ENABLED) {
+  if (enabled.length && !web && !management.close && !management.timer) {
     management.timer = setTimeout(() => {
       management.timer = null
-      if (management.members.size && !management.close) management.close = startFallbackServer(publishAllSections)
+      if (!management.close) management.close = startFallbackServer(publishAllSections)
     }, 15000)
   }
 }
@@ -3344,7 +3437,9 @@ function setWorkspace(dir, options = {}) {
   const picked = explicit || fromEnv
   WORKSPACE_ROOT = picked ? path.resolve(picked) : ''
   const declared = String((options && options.source) || '').trim()
-  WORKSPACE_ROOT_FROM = declared || (explicit ? 'config' : picked ? 'env' : 'none')
+  // `fromEnv` 而不是 `picked`：picked 是 `explicit || fromEnv`，两个都空时才是 none，
+  // 但读的人得在脑子里展开一次才看得出这两者等价。直接写来源更直白。
+  WORKSPACE_ROOT_FROM = declared || (explicit ? 'config' : fromEnv ? 'env' : 'none')
   if (WORKSPACE_ROOT && !fs.existsSync(WORKSPACE_ROOT)) {
     log(
       'workspace: 根目录不存在 ' + WORKSPACE_ROOT + '（来源 ' + WORKSPACE_ROOT_FROM + '）；' +
@@ -3354,19 +3449,33 @@ function setWorkspace(dir, options = {}) {
   return WORKSPACE_ROOT
 }
 
+function isDescendant(root, target) {
+  const rel = path.relative(root, target)
+  return !!rel && rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel)
+}
+
 function workspaceResolve(target) {
   if (!WORKSPACE_ROOT) throw new Error('workspace_write: 未设置工作区（宿主需先调用 setWorkspace）')
   const raw = String(target || '').trim()
   if (!raw) throw new Error('workspace_write: path 不能为空')
   const abs = raw.startsWith('/') ? path.resolve(raw) : path.resolve(WORKSPACE_ROOT, raw)
   const root = WORKSPACE_ROOT
-  if (abs !== root && !abs.startsWith(root + path.sep)) {
+  if (!isDescendant(root, abs)) {
     throw new Error(
       'workspace_write: 只能写 ' + root + ' 之内，拒绝 ' + abs +
         '（工作区根来源：' + WORKSPACE_ROOT_FROM + '；换端请配 config.workspaceRoot 或 DSH_MEMORY_WORKSPACE）',
     )
   }
-  return abs
+  const physicalRoot = fs.realpathSync(root)
+  let current = physicalRoot
+  for (const part of path.relative(root, abs).split(path.sep)) {
+    current = path.join(current, part)
+    if (fs.lstatSync(current, { throwIfNoEntry: false })) {
+      current = fs.realpathSync(current)
+      if (!isDescendant(physicalRoot, current)) throw new Error('workspace_write: 链接目标越出工作区')
+    }
+  }
+  return current
 }
 
 function workspaceWrite(args) {
@@ -3376,8 +3485,20 @@ function workspaceWrite(args) {
   if (bytes > WORKSPACE_MAX_BYTES) throw new Error('workspace_write: 内容超过 ' + WORKSPACE_MAX_BYTES + ' 字节')
   const mode = String(args.mode || 'overwrite') === 'append' ? 'append' : 'overwrite'
   fs.mkdirSync(path.dirname(abs), { recursive: true })
-  if (mode === 'append') fs.appendFileSync(abs, content)
-  else fs.writeFileSync(abs, content)
+  if (workspaceResolve(args.path) !== abs) throw new Error('workspace_write: 写入前路径已改变')
+  const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | (fs.constants.O_NOFOLLOW || 0)
+  const fd = fs.openSync(abs, flags | (mode === 'append' ? fs.constants.O_APPEND : 0))
+  try {
+    const file = fs.fstatSync(fd, { bigint: true })
+    const target = fs.statSync(workspaceResolve(args.path), { bigint: true })
+    if (!file.isFile() || file.dev !== target.dev || file.ino !== target.ino) {
+      throw new Error('workspace_write: 文件已改变或并非常规文件')
+    }
+    if (mode === 'overwrite') fs.ftruncateSync(fd)
+    fs.writeFileSync(fd, content)
+  } finally {
+    fs.closeSync(fd)
+  }
   return { ok: true, path: abs, bytes, mode }
 }
 
@@ -3779,12 +3900,17 @@ function structuralResidueError(tool, fields) {
 const JOURNAL_RESIDUE_FIELDS = ['summary', 'talked', 'where', 'quote', 'open', 'time', 'status', 'card']
 
 export function mount(host, opts = {}) {
-  const useHttp = opts.http !== false
-  httpEnabled = useHttp
-  // 兜底：有的宿主只传 opts.workspaceRoot，不在适配层调 setWorkspace()。
-  // 适配层（android-plugin/index.js）已经显式调过，这里重复一次无害——
-  // 两边都先于工具注册，所以 workspace_write 的描述拿到的仍是同一个根。
-  if (opts.workspaceRoot) setWorkspace(opts.workspaceRoot)
+  // 兜底：有的宿主只传 opts.workspaceRoot，不走适配层的 setWorkspace()。
+  // 包一层 try/catch——workspace 配置错不该让整个 mount 挂掉，
+  // 最坏情况只是 workspace_write 不注册，记忆工具照常可用。
+  if (opts.workspaceRoot) {
+    try {
+      setWorkspace(opts.workspaceRoot)
+    } catch (err) {
+      log('workspace: mount 设置失败', String(err && err.message))
+    }
+  }
+  const useHttp = opts.http !== false && process.env.DSH_MEMORY_HTTP !== '0'
   // 按 profile 裁剪工具：chat 只保留日常检索/写入，维护类（stats/sync/restore）不挂。
   // 用黑名单而不是白名单——插件升级新增工具时默认仍会注册，不会漏挂。
   const excludeTools = new Set(Array.isArray(opts.toolsExclude) ? opts.toolsExclude.map(String) : [])
@@ -4432,11 +4558,11 @@ export function mount(host, opts = {}) {
         const refUpdates = []
         for (const hit of final) {
           if (hit.type !== 'entry') continue
-          refUpdates.push({ id: hit.e.id, refs: (Number(hit.e.refs) || 0) + 1, last_ref_at: new Date().toISOString() })
+          refUpdates.push({ id: hit.e.id, last_ref_at: new Date().toISOString() })
         }
         if (refUpdates.length) {
           try {
-            updateEntries(refUpdates)
+            withEntriesLock(() => rewriteEntries(refUpdates, true))
           } catch (err) {
             log('refs update failed:', String(err && err.message))
           }
@@ -4718,7 +4844,7 @@ export function mount(host, opts = {}) {
         const incoming = String(args.text || '').slice(0, MAX_ENTRY_CHARS)
         const dup = readEntries().find((e) => similarity(e.text, incoming) >= 0.85)
         if (dup && incoming.trim()) {
-          appendEntry({ ...dup, refs: (dup.refs || 0) + 1, last_ref_at: new Date().toISOString() })
+          withEntriesLock(() => rewriteEntries([{ id: dup.id, last_ref_at: new Date().toISOString() }], true))
           return { id: dup.id, stored: false }
         }
         // 条目补归属，和卡的 routes 同一套坐标系。
@@ -4833,6 +4959,7 @@ export function mount(host, opts = {}) {
             removed: { type: 'number', required: true },
             total: { type: 'number', required: true },
             aborted: { type: 'boolean' },
+            reason: { type: 'string' },
             unigram: { type: 'object', additionalProperties: false, properties: {
               rebuilt: { type: 'boolean', required: true },
               docs: { type: 'number' }, chars: { type: 'number' },
@@ -4986,7 +5113,8 @@ export function mount(host, opts = {}) {
             }
           }
         }
-        const id = writeTopic({ id: args.id, title, scope: args.scope, body, routes, strongWords: args.strong_words })
+        const scope = args.scope ?? existing?.scope
+        const id = writeTopic({ id: args.id, title, scope, body, routes, strongWords: args.strong_words })
         growthLog('topic', id, title)
         log('topic written', id)
         if (dupIds.length) log('memory_summarize: ' + dupIds.length + ' 条内容与已有条目重叠')
@@ -5903,7 +6031,7 @@ export function mount(host, opts = {}) {
   // web / desktop 组合里有 WebServer，直接挂同源路由，不占新端口。
   // sdk / acp 组合里没有这个服务，只能自己起一个只听 127.0.0.1 的小服务，
   // 否则把 chat 切到 sdk profile 之后，记忆管理页就彻底打不开了。
-  const member = { publish: publishSection, web: null }
+  const member = { publish: publishSection, web: null, useHttp }
   management.members.add(member)
   const setWeb = web => {
     if (!management.members.has(member)) return
@@ -6127,7 +6255,7 @@ function setupRoutes(webServer, publishSection) {
             // 完整版：带上 journal / reminders / archive / 配置，用于整机迁移。
             bundle.journal = { files: readDirBundle(JOURNAL_DIR) }
             bundle.reminders = fs.existsSync(REMINDERS_PATH) ? fs.readFileSync(REMINDERS_PATH, 'utf8') : ''
-            bundle.archive = { files: readDirBundle(ARCHIVE_DIR) }
+            bundle.archive = { files: readDirBundle(ARCHIVE_DIR, true) }
             bundle.config = {
               aliases: readJsonFileSafe(ALIAS_PATH),
               retrieval: readJsonFileSafe(RETRIEVAL_PATH),
@@ -6196,7 +6324,7 @@ function setupRoutes(webServer, publishSection) {
           try { bundle = validateBundle(b) } catch (err) {
             return send(res, 400, { error: err.message })
           }
-          const backup = importBundle(bundle)
+          const backup = withEntriesLock(() => importBundle(bundle))
           const entryCount = bundle.entries.length
           publishSection()
           return send(res, 200, {

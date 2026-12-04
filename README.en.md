@@ -201,7 +201,7 @@ Continuity across sessions depends on the integration using the same memory dire
 
 ## Getting started
 
-The integrations below share one core engine. **Node.js 20 or newer is required.** Pick one according to whether your host needs auto-injection.
+The integrations below share one core engine and support **Node.js 20 or newer**. Syncing compressed DSH sessions also requires native `zstdDecompressSync` (22.15+ on Node 22, 23.8+ on Node 23). Older runtimes can still read and write memories and search imported archives.
 
 | Integration | Good for | How to use it |
 | --- | --- | --- |
@@ -393,6 +393,8 @@ memory/
 | --- | --- | --- |
 | Management page | Listens on `127.0.0.1` only; has a same-origin check but **no token**; exposes write endpoints such as `PUT /memory/api/l1`, `PATCH`/`DELETE /memory/api/entries`, and `POST /memory/api/import` | Cross-site requests from a browser are rejected; other processes on the same machine that know the address can still read, write, and delete memories. Set `DSH_MEMORY_HTTP=0` if you do not need the page. |
 | Memory files | Plaintext Markdown / JSONL / JSON | Relies on filesystem permissions alone; do not put the memory directory on a shared or synced location. |
+| Workspace writes | Only paths under the root given to `setWorkspace()` are writable. The literal path is checked first, then every segment is resolved to its real path; a link that points outside the root is refused; the opened file's inode is compared before writing. | A symlink built to escape the root still cannot redirect a write. |
+| Backup import | Every path segment of a filename goes through an allowlist: `..`, backslashes, `<>:"\|?*`, control characters, trailing dots or spaces, and Windows reserved device names are all refused. | A malicious backup bundle cannot write files outside the staging tree. |
 | Session archive | `archive/` is a **plaintext copy** of the host's raw conversation | Delete it together with the memory directory. |
 | Injected content | L1 and topic cards enter the system prompt | Treat memory content as **untrusted input**: records from web pages, pasted text, or third-party sessions may carry instructions. |
 
@@ -404,11 +406,11 @@ Run the tests from the repository root. They use temporary directories, and the 
 npm test
 ```
 
-Expect **98 tests, 97 passing, 1 skipped** — the skipped one is the DSH adapter case, which needs `@deepseek-ai/dsh-tools` and is skipped automatically in a clean environment.
+Expect **156 tests**. With Git available it is 155 passing and 1 skipped (the DSH adapter case, which needs `@deepseek-ai/dsh-tools`); without Git one more test fails — the packaging-timestamp case calls `git` to read the commit time and reports `spawnSync git ENOENT`.
 
 | Design choice | What to consider when integrating |
 | --- | --- |
-| Local file storage | Easy to edit by hand, back up, and diff. Writes assume a single process, a single instance, and serialized calls. |
+| Local file storage | Easy to edit by hand, back up, and diff. Engine processes on one machine coordinate fact appends, updates, and compaction through `.entry-locks/`. Serialize edits to other files. |
 | Keyword retrieval and topic routing | Suits memory stores whose terminology and aliases can be maintained and that need explicit trigger rules. Cases that need semantic similarity can add a vector search alongside. |
 | In-process routing state | Cooldowns and stickiness are held by the current process. |
 | Storage and inference handled separately | Memory files stay local. When the host uses a remote model, the context handed to that model may include retrieved or injected memories. |
@@ -427,7 +429,7 @@ This section is written from actual testing and usage.
 **Storage and runtime**
 
 - **The session archive only speaks the DSH format**: `session.v4.jsonl.zstd` is decompressed frame by frame. Other hosts' session sources need their own provider adapter.
-- **Single process, single instance**: routing cooldowns and stickiness live in process memory; multiple processes writing the same directory will not see each other's state.
+- **Routing state is process-local**: cooldowns and stickiness are never shared across processes. Fact-entry appends, updates and compaction are coordinated through `.entry-locks/`, so multiple processes writing entries is safe; hand-editing files should still be serialized.
 - **Keywords need manual maintenance**: routing quality depends on how well the keywords and aliases in `topics.index.md` are written; there is no automatic learning.
 - **The same idea said differently may not fire**: `auth` and `authentication` share no characters; unless the variants are written into `strong_words` or the index keywords, they will not be recalled.
 - **Very common single characters are rejected by the guard**: single-character triggers pass a function-word blacklist and a character-frequency cap (above 80 is refused), so characters like 「记」 never trigger; only low-frequency characters that are stable in the target domain get through.
@@ -442,8 +444,8 @@ This section is written from actual testing and usage.
 
 **Tests**
 
-- **Real-host verification has only been done on mobile**: every live run so far is **Android + the DSH plugin**. MCP over stdio, MCP over Streamable HTTP, the Claude Code hook, and the JavaScript library have only been exercised by sandboxed unit tests, never in a real host. **Coverage is insufficient and these interfaces are not guaranteed to work** — try them in a small scope before pointing them at a production memory store.
-- **Assembly-layer tests are not in the repository**: 19 test files and 140 cases ship here (1 skipped). Another five assembly-layer scripts (sticky, cooldown, wiring, confidence, routing-fix) depend on a real memory store as a fixture and currently run only in the development environment, roughly 16 scripts and 400 assertions in total.
+- **Real-host verification has only covered two combinations**: **Android + the DSH plugin** (17 tools sideloaded, 541-case suite, both export scopes) and **Windows + the DSH desktop plugin** (16 tools, newest-first entries, both export scopes, health check). MCP over stdio, MCP over Streamable HTTP, the Claude Code hook, and the JavaScript library have only been exercised by sandboxed unit tests, never in a real host. **Coverage is insufficient and these interfaces are not guaranteed to work** — try them in a small scope before pointing them at a production memory store.
+- **Assembly-layer tests are not in the repository**: 27 test files and 156 cases ship here (1 skipped). Another five assembly-layer scripts (sticky, cooldown, wiring, confidence, routing-fix) depend on a real memory store as a fixture and currently run only in the development environment, roughly 16 scripts and 400 assertions in total.
 
 ## Origin and license
 

@@ -6,6 +6,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
+import zlib from 'node:zlib'
 import path from 'node:path'
 import { fakeHost, loadEngine, makeStore } from './helpers.mjs'
 
@@ -29,7 +30,8 @@ function seedArchived(home, ids, options = {}) {
   const manifest = {}
   for (const id of ids) {
     if (!options.withoutBody) fs.writeFileSync(path.join(archive, id + '.txt'), '正文 ' + id, 'utf8')
-    manifest[id] = { file: '/gone', mtime: 1, updated: '2026-01-01', messages: 3, chars: 120, title: '会话 ' + id }
+    const file = path.join(options.sessionsDir || path.join(home, 'sessions'), 'session-' + id, 'session.v4.jsonl.zstd')
+    manifest[id] = { file, mtime: 1, updated: '2026-01-01', messages: 3, chars: 120, title: '会话 ' + id }
   }
   fs.writeFileSync(path.join(archive, 'sync-manifest.json'), JSON.stringify(manifest), 'utf8')
   return archive
@@ -67,15 +69,31 @@ test('已删除会话：源文件消失后索引行也要删掉', async () => {
   const home = makeStore()
   const live = 'bbbbbbbb-1111-2222-3333-444444444444'
   const gone = 'deadbeef-1111-2222-3333-444444444444'
-  const archive = seedArchived(home, [live, gone])
   const sessions = makeSessions([live]) // 只保留 live，gone 已被用户删除
+  const archive = seedArchived(home, [live, gone], { sessionsDir: sessions })
 
   const result = await sync(home, sessions)
 
+  if (!zlib.zstdDecompressSync) {
+    assert.equal(result.aborted, true)
+    assert.deepEqual(indexIds(archive), [live, gone])
+    assert.ok(fs.existsSync(path.join(archive, gone + '.txt')))
+    return
+  }
   assert.equal(result.aborted, undefined, '有源文件时不应中止')
   assert.ok(!fs.existsSync(path.join(archive, gone + '.txt')), '已删会话的归档正文应被清理')
   const ids = indexIds(archive)
   assert.ok(!ids.includes(gone), '已删会话不能留下孤儿索引行')
+})
+
+test('升级前迁入的外部清单不授权本机删除归档', async () => {
+  const home = makeStore()
+  const old = 'aaaaaaaa-1111-2222-3333-444444444444'
+  const archive = seedArchived(home, [old])
+  const result = await sync(home, makeSessions(['bbbbbbbb-1111-2222-3333-444444444444']))
+  assert.equal(result.removed, 0)
+  assert.ok(fs.existsSync(path.join(archive, old + '.txt')))
+  assert.deepEqual(indexIds(archive), [old])
 })
 
 test('空会话：不进索引，也不留空归档文件', async () => {
@@ -85,7 +103,12 @@ test('空会话：不进索引，也不留空归档文件', async () => {
   const archive = seedArchived(home, [live], { withoutBody: true })
   const sessions = makeSessions([live]) // 内容为空 → sessionToText 返回 null
 
-  await sync(home, sessions)
+  const result = await sync(home, sessions)
+  if (!zlib.zstdDecompressSync) {
+    assert.equal(result.aborted, true)
+    assert.deepEqual(indexIds(archive), [live])
+    return
+  }
 
   assert.equal(fs.existsSync(path.join(archive, live + '.txt')), false, '空会话不该写出空文件')
   assert.ok(!indexIds(archive).includes(live), '空会话不该留在索引里')

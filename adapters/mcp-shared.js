@@ -4,6 +4,7 @@
  * adapters/mcp.js（stdio）与 adapters/mcp-http.js（Streamable HTTP）都从这里取，
  * 保证两个传输暴露的工具、描述、错误码完全一致。
  */
+import { readFile } from 'node:fs/promises'
 import { mount, PLUGIN_NAME } from '../src/engine.js'
 
 export const PROTOCOL_VERSION = '2024-11-05'
@@ -30,17 +31,19 @@ export function specToSchema(spec) {
   const properties = {}
   const required = []
   for (const [key, value] of Object.entries(spec || {})) {
-    const prop = { type: value.type }
-    if (value.description) prop.description = value.description
-    if (value.enum) prop.enum = value.enum
-    if (value.items) prop.items = typeof value.items === 'object' && !value.items.type
-      ? specToSchema(value.items)
-      : value.items
-    properties[key] = prop
-    if (value.required) required.push(key)
+    properties[key] = fieldSchema(value)
+    if (value.required === true) required.push(key)
   }
   const schema = { type: 'object', properties }
   if (required.length) schema.required = required
+  return schema
+}
+
+function fieldSchema(field) {
+  const { required, properties, items, ...schema } = field
+  if (properties) Object.assign(schema, specToSchema(properties))
+  if (Array.isArray(required)) schema.required = [...new Set([...(schema.required || []), ...required])]
+  if (items) schema.items = items.type ? fieldSchema(items) : specToSchema(items)
   return schema
 }
 
@@ -102,8 +105,8 @@ let cachedVersion = null
 async function packageVersion() {
   if (cachedVersion) return cachedVersion
   try {
-    const pkg = await import('../package.json', { with: { type: 'json' } })
-    cachedVersion = pkg.default?.version || '0.0.0'
+    const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
+    cachedVersion = pkg.version || '0.0.0'
   } catch {
     cachedVersion = '0.0.0'
   }

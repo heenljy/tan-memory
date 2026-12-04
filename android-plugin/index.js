@@ -72,13 +72,19 @@ export const inject = ['tools', 'systemPrompt']
 
 export function apply(ctx, config = {}) {
   // 引擎默认不注册 workspace_write；Android 对话模式要靠它写文件，所以这里显式给根目录。
-  // 三档来源分开传：内置兜底不能冒充「config」，否则排查时分不清到底有没有人配过。
+  // 优先级：config.workspace > DSH_MEMORY_WORKSPACE > Android 默认工作区。
   if (typeof setWorkspace === 'function') {
+    // 三档来源分开标记，别让硬编码默认冒充 config。
+    // 排查时看到 android-default 就知道「没人配过，用的是内置值」。
     const configured = String(config.workspace || '').trim()
-    const fromEnv = String(process.env.DSH_MEMORY_WORKSPACE || '').trim()
-    if (configured) setWorkspace(configured, { source: 'config' })
-    else if (fromEnv) setWorkspace(fromEnv, { source: 'env' })
-    else setWorkspace(DEFAULT_WORKSPACE, { source: 'android-default' })
+    if (configured) {
+      setWorkspace(configured, { source: 'config' })
+    } else if (String(process.env.DSH_MEMORY_WORKSPACE || '').trim()) {
+      // 只声明来源、不传值：让引擎自己从环境变量解析，避免两处各读一次。
+      setWorkspace(undefined, { source: 'env' })
+    } else {
+      setWorkspace(DEFAULT_WORKSPACE, { source: 'android-default' })
+    }
   }
   return mount({
     systemPrompt: {

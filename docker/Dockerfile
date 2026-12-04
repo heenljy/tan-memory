@@ -10,9 +10,13 @@
 
 FROM node:22-alpine
 
-# Pin the version so the image is reproducible. Bump alongside releases.
-ARG VERSION=0.3.0
-RUN npm install -g tan-memory@${VERSION}
+# Inspect the checkout used as the build context, including unpublished changes.
+WORKDIR /opt/tan-memory
+COPY package.json LICENSE NOTICE.md ./
+COPY src/ ./src/
+COPY bin/ ./bin/
+COPY adapters/ ./adapters/
+RUN chmod +x bin/tan-memory.js && ln -s /opt/tan-memory/bin/tan-memory.js /usr/local/bin/tan-memory
 
 # Memory lives outside the image layer so it survives a rebuild or a fresh container.
 ENV TAN_MEMORY_HOME=/data

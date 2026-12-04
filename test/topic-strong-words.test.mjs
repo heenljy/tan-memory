@@ -52,6 +52,15 @@ test('只传 id + strong_words：标题正文保住，词合并', async () => {
   assert.ok(after.includes('这句话不能因为补词而消失'))
 })
 
+test('补触发词沿用原分域，显式改分域后继续沿用新值', async () => {
+  const { id } = await host.call('memory_summarize', { title: '分域用例', summary: '正文', scope: '工作' })
+  await host.call('memory_summarize', { id, strong_words: ['交付'] })
+  assert.equal(engine.readTopic(id).scope, '工作')
+  await host.call('memory_summarize', { id, scope: '项目' })
+  await host.call('memory_summarize', { id, strong_words: ['排期'] })
+  assert.equal(engine.readTopic(id).scope, '项目')
+})
+
 test('新建缺 summary 报错', async () => {
   await assert.rejects(
     () => host.call('memory_summarize', { title: '只有标题' }),
