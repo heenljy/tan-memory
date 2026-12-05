@@ -9,6 +9,21 @@ const home = makeStore()
 const E = await loadEngine(home)
 const host = fakeHost(E, home)
 
+test('摘要窗口在需要时扩展到完整命中段', () => {
+  const body = '左'.repeat(100) + '首' + '中'.repeat(798) + '尾' + '右'.repeat(100)
+  for (const size of [500, 600]) {
+    for (const [start, end] of [[0, 801], [100, 900], [199, 1000], [100, 100 + size], [0, 1000]]) {
+      const expected = (start ? '…' : '') + body.slice(start, end) + (end < body.length ? '…' : '')
+      assert.deepEqual(E.windowAround(body, { start, end }, size), {
+        text: expected, cut: start > 0 || end < body.length,
+      })
+    }
+    const middle = 500
+    assert.equal(E.windowAround(body, { start: middle, end: middle + 1 }, size).text,
+      '…' + body.slice(middle - size / 2, middle + size / 2) + '…')
+  }
+})
+
 test('疑问成分不进 token 列表', () => {
   const noisy = E.expandTokens('缓存迁移有什么问题吗')
   for (const word of ['什么', '问题', '吗']) {

@@ -3,7 +3,7 @@
   "name": "io.github.heenljy/tan-memory",
   "title": "tan-memory",
   "description": "Local, inspectable long-term memory for AI agents. Plain Markdown/JSONL, zero deps.",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "websiteUrl": "https://github.com/heenljy/tan-memory",
   "repository": {
     "url": "https://github.com/heenljy/tan-memory",
@@ -13,7 +13,7 @@
     {
       "registryType": "npm",
       "identifier": "tan-memory",
-      "version": "0.4.1",
+      "version": "0.4.2",
       "transport": {
         "type": "stdio"
       },
