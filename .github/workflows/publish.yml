@@ -1,1 +1,62 @@
-gh auth refresh -h github.com -s workflow
+name: publish
+
+# 发布走 GitHub Actions：npm 用 OIDC 换短期凭据并生成 provenance 签名，
+# 仓库里不再需要长期 NPM_TOKEN（npm 已停用 classic token）。
+#
+# 首次发布前需在 npmjs.com 做一次性配置（网页操作，无法由仓库完成）：
+#   tan-memory → Settings → Trusted Publishing → GitHub Actions
+#   Organization or user: heenljy
+#   Repository:           tan-memory
+#   Workflow filename:    publish.yml
+#   Allowed action:       npm publish   ← 2026-05 之后新建的配置必须显式勾选
+#
+# 两个必须遵守的约束，改动前先读：
+#   1. 必须用 Node 24。可信发布要求 npm >= 11.5.1，Node 22 自带 npm 10.x，
+#      npm 10 不会尝试 OIDC，直接 ENEEDAUTH。
+#   2. 不要给 setup-node 传 registry-url。它会写出
+#      _authToken=${NODE_AUTH_TOKEN} 的 .npmrc，而 npm 优先用这个占位 token
+#      而不是走 OIDC，症状是 provenance 签名成功但 PUT 返回 404（npm/cli#8730）。
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write # 可信发布 / provenance 必需
+
+jobs:
+  npm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Ensure npm >= 11.5.1
+        run: |
+          set -euo pipefail
+          echo "node=$(node --version) npm=$(npm --version)"
+          if [ "$(printf '%s\n11.5.1\n' "$(npm --version)" | sort -V | head -n1)" != "11.5.1" ]; then
+            echo "npm too old for trusted publishing, upgrading"
+            npm install -g npm@^11.5.1
+            echo "npm now $(npm --version)"
+          fi
+
+      - name: Version guard
+        if: github.event_name == 'release'
+        run: |
+          set -euo pipefail
+          PKG=$(node -p "require('./package.json').version")
+          TAG="${GITHUB_REF_NAME#v}"
+          echo "package.json=$PKG tag=$TAG"
+          test "$PKG" = "$TAG" || { echo "::error::package.json 版本与 tag 不一致"; exit 1; }
+
+      - name: Test
+        run: node --test test/*.test.mjs
+
+      - name: Publish with provenance
+        run: npm publish --provenance --access public
