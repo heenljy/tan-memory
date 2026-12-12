@@ -1,0 +1,27 @@
+{
+  "name": "dsh-memory",
+  "version": "0.8.1",
+  "private": true,
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "keywords": [
+    "dsh-plugin",
+    "dsh",
+    "deepseek-harness",
+    "memory",
+    "long-term-memory",
+    "agent"
+  ],
+  "description": "DSH (DeepSeek Harness) plugin for tan-memory on Android: L1 prompt section, memory tools, and the /memory management page.",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "vendor",
+    "LICENSE",
+    "README.md"
+  ]
+}

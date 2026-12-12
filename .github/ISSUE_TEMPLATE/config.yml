@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Install / connection problems
+    url: https://github.com/heenljy/tan-memory/blob/main/docs/TROUBLESHOOTING.md
+    about: Read this first — most "it doesn't work" cases are covered with a fix.
+  - name: How it works
+    url: https://github.com/heenljy/tan-memory/blob/main/docs/ARCHITECTURE.md
+    about: The four layers, retrieval and routing, and why the design is shaped this way.
+  - name: Commercial licensing
+    url: https://github.com/heenljy/tan-memory#商业授权
+    about: For embedding tan-memory in a closed-source product without the AGPL source obligations.

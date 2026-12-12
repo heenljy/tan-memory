@@ -1,0 +1,29 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.heenljy/tan-memory",
+  "title": "tan-memory",
+  "description": "Local, inspectable long-term memory for AI agents. Plain Markdown/JSONL, zero deps.",
+  "version": "0.4.0",
+  "websiteUrl": "https://github.com/heenljy/tan-memory",
+  "repository": {
+    "url": "https://github.com/heenljy/tan-memory",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "tan-memory",
+      "version": "0.4.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "TAN_MEMORY_HOME",
+          "description": "Memory store directory. A leading ~/ is expanded to your home directory. Defaults to ~/.dsh/memory.",
+          "isRequired": false
+        }
+      ]
+    }
+  ]
+}

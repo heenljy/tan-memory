@@ -1,0 +1,438 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>记忆管理</title>
+<style>
+:root{color-scheme:light dark}
+body{font:15px/1.6 system-ui,-apple-system,"PingFang SC",sans-serif;margin:0;padding:16px;max-width:760px}
+h1{font-size:18px;margin:0 0 4px}
+.muted{opacity:.6;font-size:13px}
+.hint{font-size:12px;opacity:.55}
+section{margin-top:20px}
+textarea{width:100%;box-sizing:border-box;font:13px/1.5 ui-monospace,monospace;padding:8px;border-radius:8px;border:1px solid #8884;min-height:120px;background:transparent;color:inherit}
+textarea::placeholder{color:inherit;opacity:.5}
+button{font:inherit;padding:6px 12px;border-radius:8px;border:1px solid #8884;background:#8881;color:inherit;cursor:pointer}
+button.primary{background:#3b82f6;border-color:#3b82f6;color:#fff}
+button:disabled{opacity:.4;cursor:not-allowed;filter:grayscale(1)}
+/* 顶栏按钮：白色实心 + 深色描边，和设置面板里的「充值 / 查询用量」一致 */
+.pill{font:inherit;font-size:13px;padding:7px 14px;border-radius:12px;border:1px solid #ffffff2e;background:#ffffff12;color:inherit;cursor:pointer;white-space:nowrap}
+.pill.solid{background:#ffffff;border-color:#ffffff;color:#101013}
+.row{display:flex;gap:8px;align-items:center}
+.item{padding:10px;border:1px solid #8883;border-radius:10px;margin-bottom:8px}
+.item .meta{font-size:12px;opacity:.6;margin-top:4px}
+.tag{display:inline-block;font-size:11px;padding:1px 6px;border-radius:6px;background:#8882;margin-right:4px}
+input[type=text]{flex:1;padding:8px;border-radius:8px;border:1px solid #8884;background:transparent;color:inherit;font:inherit}
+mark{background:#fde68a;color:#111;padding:0 1px;border-radius:2px}
+.hit{font-size:13px;opacity:.85;margin-top:6px;line-height:1.65;white-space:pre-wrap;word-break:break-word}
+</style></head><body>
+<div class="row" style="justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+  <h1 style="margin:0">记忆管理</h1>
+  <div class="row" style="gap:8px">
+    <button class="pill" onclick="document.getElementById('imp').click()">导入记忆</button>
+    <button class="pill solid" onclick="openExportPicker()">导出记忆</button>
+    <input type="file" id="imp" accept="application/json,.json" style="display:none" onchange="importAll(this)">
+  </div>
+</div>
+<div class="muted" style="margin-top:4px"><span id="stat">加载中…</span> <span id="dmsg"></span></div>
+
+<div id="exportPicker" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:9;align-items:center;justify-content:center">
+  <div style="background:#1e1e22;background:light-dark(#fff,#1e1e22);color:#eee;color:light-dark(#111,#eee);border-radius:14px;padding:18px;width:min(340px,90vw);box-shadow:0 12px 48px rgba(0,0,0,.35)">
+    <div id="exportStep1">
+      <strong>导出范围</strong>
+      <div class="muted" style="margin:6px 0 12px">轻量版：L1、事实条目、专题卡、路由索引，用于日常备份。完整版再加 Journal、Reminders、原始会话、别名/检索配置，用于整机迁移。</div>
+      <div class="row" style="flex-direction:column;gap:8px;align-items:stretch">
+        <button class="pill solid" onclick="pickExportScope('lite')">轻量版</button>
+        <button class="pill" onclick="pickExportScope('full')">完整版（文件较大）</button>
+      </div>
+    </div>
+    <div id="exportStep2" style="display:none">
+      <strong>导出到哪里？</strong>
+      <div class="muted" style="margin:6px 0 12px" id="exportScopeHint"></div>
+      <div class="row" style="flex-direction:column;gap:8px;align-items:stretch">
+        <button class="pill" onclick="doExport('DSH')">DSH 工作区（记忆导出/）</button>
+        <button class="pill" onclick="doExport('Download')">手机「下载」文件夹</button>
+        <button class="pill" onclick="doExport('Documents')">手机「文档」文件夹</button>
+      </div>
+      <div style="margin-top:12px;text-align:right"><button class="pill" onclick="showExportScope()">← 返回</button></div>
+    </div>
+    <div style="margin-top:12px;text-align:right"><button class="pill" onclick="closeExportPicker()">取消</button></div>
+  </div>
+</div>
+
+<section>
+  <div class="row" style="justify-content:space-between">
+    <strong>记忆摘要</strong>
+    <span class="muted" id="l1size"></span>
+  </div>
+  <div class="muted">每轮对话都会注入。改完立即生效。</div>
+  <textarea id="l1" placeholder=""></textarea>
+  <div class="row" style="margin-top:8px;flex-wrap:wrap">
+    <button class="primary" id="saveBtn" disabled onclick="saveL1()">保存摘要</button>
+    <span class="hint">可手动修改并保存</span>
+    <span class="muted" id="l1msg"></span>
+  </div>
+</section>
+
+<section>
+  <strong>专题摘要</strong>
+  <div class="muted">项目、剧情、阶段总结。你说「记住这段」时存到这里。</div>
+  <div id="topics" style="margin-top:8px"></div>
+</section>
+
+
+<section>
+  <strong>事实条目</strong>
+  <div class="row" style="margin:8px 0">
+    <input type="text" id="q" placeholder="搜索记忆与专题…" oninput="scheduleSearch()">
+    <button onclick="runSearch()">刷新</button>
+  </div>
+  <div id="list"></div>
+</section>
+
+<script>
+const DEFAULT_L1 = "# 核心记忆\n\n（空。偏好与原则会在对话中逐渐累积。）";
+let state = { l1: "", entries: [] };
+let topics = [];
+let pristine = "";
+
+function esc(s){return String(s ?? "").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]))}
+
+function actionId(id){ return encodeURIComponent(String(id)).replace(/'/g, '%27'); }
+async function request(url, options){
+  const response = await fetch(url, options);
+  if (!response.ok) throw new Error('请求失败（' + response.status + '）');
+  return response;
+}
+window.addEventListener('unhandledrejection', event => {
+  document.getElementById('dmsg').textContent = event.reason?.message || '操作失败，请重试';
+  event.preventDefault();
+});
+let loadVersion = 0;
+let topicsVersion = 0;
+/* ── L1 摘要 ── */
+function applyL1(l1){
+  const ta = document.getElementById("l1");
+  const t = (l1 || "").trim();
+  if (t === "" || t === DEFAULT_L1.trim()) {
+    ta.value = "";
+    ta.placeholder = DEFAULT_L1;
+  } else {
+    ta.value = l1;
+    ta.placeholder = "写点什么…";
+  }
+  pristine = ta.value;
+  updateSave();
+}
+
+function updateSave(){
+  const ta = document.getElementById("l1");
+  document.getElementById("saveBtn").disabled = l1Saving || ta.value === pristine;
+  document.getElementById("l1size").textContent = "约 " + ta.value.length + " 字";
+}
+
+let l1Saving = false;
+async function saveL1(){
+  if (l1Saving) return;
+  l1Saving = true;
+  loadVersion++;
+  try {
+  const ta = document.getElementById('l1');
+  const submitted = ta.value;
+  const body = submitted.trim() === '' ? DEFAULT_L1 : submitted;
+  await request('/memory/api/l1', { method: 'PUT', body });
+  state.l1 = body;
+  pristine = submitted;
+  updateSave();
+  document.getElementById('l1msg').textContent = '已保存，立即生效';
+  setTimeout(() => document.getElementById('l1msg').textContent = '', 2500);
+  } finally { l1Saving = false; updateSave(); }
+}
+
+/* ── 专题摘要 ── */
+async function loadTopics(){
+  const version = ++topicsVersion;
+  const r = await request("/memory/api/topics");
+  const d = await r.json();
+  if (version !== topicsVersion) return;
+  topics = d.topics || [];
+  await runSearch();
+}
+
+// Keep the actual editor node across search/filter renders, including focus,
+// draft text and in-flight load/save ownership. Never persist drafts to disk.
+const topicEditors = new Map();
+function renderTopics(items){
+  const focused = document.activeElement;
+  const selection = focused && focused.tagName === 'TEXTAREA'
+    ? [focused.selectionStart, focused.selectionEnd] : null;
+  document.querySelectorAll('#topics [id^="tp_"]').forEach(box => {
+    topicEditors.set(box.id, box);
+  });
+  const list = items === undefined ? topics : items;
+  const el = document.getElementById("topics");
+  if (!list.length) { el.innerHTML = '<div class="muted">还没有专题摘要</div>'; return; }
+  el.innerHTML = list.map(t =>
+    '<div class="item">' +
+      '<div class="row" style="justify-content:space-between">' +
+        '<strong>' + esc(t.title) + '</strong>' +
+        '<span class="muted">' + esc(String(t.updated_at||"").slice(0,10)) + '</span>' +
+      '</div>' +
+      '<div class="meta"><span class="tag">' + esc(t.scope||"") + '</span>' +
+        '<a href="#" data-toggle="' + esc(t.id) + '">展开</a></div>' +
+      (t.matched && t.span ? '<div class="hit" id="hit_' + esc(t.id) + '"></div>' : '') +
+      '<div id="tp_' + esc(t.id) + '" style="display:none;margin-top:8px">' +
+        '<textarea id="ta_' + esc(t.id) + '" oninput="markDirty(decodeURIComponent(\'' + actionId(t.id) + '\'))"></textarea>' +
+        '<div class="row" style="margin-top:6px">' +
+          '<button class="primary" id="tb_' + esc(t.id) + '" disabled onclick="saveTopic(decodeURIComponent(\'' + actionId(t.id) + '\'))">保存</button>' +
+          '<span class="muted" id="tm_' + esc(t.id) + '"></span>' +
+        '</div>' +
+      '</div>' +
+    '</div>'
+  ).join("");
+
+  el.querySelectorAll('[id^="tp_"]').forEach(box => {
+    const previous = topicEditors.get(box.id);
+    if (previous) box.replaceWith(previous);
+  });
+  el.querySelectorAll('[data-toggle]').forEach(a => {
+    a.addEventListener('click', (ev) => { ev.preventDefault(); toggleTopic(a.dataset.toggle); });
+  });
+  loadTopicHits(list);
+  if (selection && focused.isConnected && el.contains(focused)) {
+    focused.focus({preventScroll:true});
+    focused.setSelectionRange(...selection);
+  }
+}
+
+/* 命中预览：用后端返回的 span（相对完整正文）把命中的那截包进 <mark>。 */
+async function loadTopicHits(items){
+  for (const t of items) {
+    if (!t.matched || !t.span) continue;
+    const el = document.getElementById('hit_' + t.id);
+    if (!el) continue;
+    try {
+      const r = await request('/memory/api/topics?id=' + encodeURIComponent(t.id));
+      const d = await r.json();
+      const body = d.body || '';
+      const start = t.span.start | 0, end = t.span.end | 0;
+      const ws = Math.max(0, start - 80), we = Math.min(body.length, end + 80);
+      if (!el.isConnected) continue;
+      el.innerHTML = (ws > 0 ? '…' : '') + esc(body.slice(ws, start)) +
+        '<mark>' + esc(body.slice(start, end)) + '</mark>' +
+        esc(body.slice(end, we)) + (we < body.length ? '…' : '');
+    } catch { /* 预览失败不影响列表 */ }
+  }
+}
+
+async function toggleTopic(id){
+  const box = document.getElementById('tp_' + id);
+  const ta = document.getElementById('ta_' + id);
+  if (!box || !ta) return;
+  if (box.style.display !== 'none') { box.style.display = 'none'; return; }
+  box.style.display = 'block';
+  if (ta.dataset.loaded || ta.dataset.loading) return;
+  ta.dataset.loading = '1';
+  ta.disabled = true;
+  try {
+    const r = await request('/memory/api/topics?id=' + encodeURIComponent(id));
+    const t = await r.json();
+    if (!ta.isConnected) return;
+    ta.value = t.body || '';
+    ta.dataset.pristine = ta.value;
+    ta.dataset.loaded = '1';
+  } finally { delete ta.dataset.loading; ta.disabled = false; }
+}
+
+/* 专题卡正文改动后才允许保存；之前按钮创建时就是 disabled 且没有解除逻辑。 */
+function markDirty(id){
+  const ta = document.getElementById("ta_" + id);
+  const btn = document.getElementById("tb_" + id);
+  if (ta && btn) btn.disabled = !!ta.dataset.saving || ta.value === (ta.dataset.pristine || "");
+}
+
+async function saveTopic(id){
+  const ta = document.getElementById('ta_' + id);
+  if (ta.dataset.saving) return;
+  ta.dataset.saving = '1';
+  const submitted = ta.value;
+  try {
+  await request('/memory/api/topics?id=' + encodeURIComponent(id), { method: 'PUT', body: submitted });
+  if (!ta.isConnected) return;
+  document.getElementById('tm_' + id).textContent = '已保存';
+  ta.dataset.pristine = submitted;
+  } finally { delete ta.dataset.saving; markDirty(id); }
+}
+
+/* ── 事实条目 ── */
+function entryCard(e){
+  return '<div class="item" id="it_' + esc(e.id) + '"><div>' + esc(e.text) + '</div><div class="meta">' +
+    '<span class="tag">' + esc(e.scope||"") + '</span>' +
+    '<span class="tag">' + esc(e.kind||"") + '</span>' +
+    '<span class="tag">' + esc(e.importance||"") + '</span>' +
+    '<span class="tag">' + (e.provenance === "stated" ? "你说过" : "推断") + '</span>' +
+    (e.locked ? '<span class="tag">已锁定</span>' : '') +
+    ((e.refs || 0) > 0 ? '<span class="tag">被引用 ' + esc(e.refs) + '</span>' : '') +
+    ' · ' + esc(String(e.created_at||"").slice(0,10)) +
+    ' <a href="#" onclick="editEntry(decodeURIComponent(\'' + actionId(e.id) + '\'));return false">编辑</a>' +
+    ' <a href="#" onclick="del(decodeURIComponent(\'' + actionId(e.id) + '\'));return false" style="color:#e55">删除</a></div></div>';
+}
+
+/* 条目列表按时间排序：最近的在前。
+   用 updated_at 兜底 created_at —— 刚改过的条目也应该浮上来，和「最近动过」的直觉一致。
+   只在全量列表用这个顺序；搜索结果保持后端的相关度顺序，不能被时间打乱。 */
+function entryTime(e){ return String((e && (e.updated_at || e.created_at)) || ""); }
+function newestFirst(a, b){ return entryTime(b).localeCompare(entryTime(a)); }
+
+function renderEntries(items, opts){
+  const list = document.getElementById("list");
+  const rows = (items || []).slice();
+  if (opts && opts.byTime) rows.sort(newestFirst);
+  list.innerHTML = rows.length
+    ? rows.map(entryCard).join("")
+    : '<div class="muted">没有条目</div>';
+}
+
+/* ── 检索：走后端接口，能命中专题卡正文；空关键词时回到本地全量列表 ── */
+let searchTimer = null;
+let searchVersion = 0;
+let searchAbort;
+function invalidateSearch(){
+  searchVersion++;
+  clearTimeout(searchTimer);
+  if (searchAbort) searchAbort.abort();
+}
+function scheduleSearch(){
+  invalidateSearch();
+  searchTimer = setTimeout(runSearch, 250);
+}
+async function runSearch(){
+  invalidateSearch();
+  const version = searchVersion;
+  const q = document.getElementById('q').value.trim();
+  if (!q) { renderEntries(state.entries, { byTime: true }); renderTopics(); return; }
+  searchAbort = new AbortController();
+  try {
+    const r = await request('/memory/api/search?q=' + encodeURIComponent(q), {signal: searchAbort.signal});
+    const d = await r.json();
+    if (version !== searchVersion || q !== document.getElementById('q').value.trim()) return;
+    renderEntries(d.entries || []);
+    renderTopics(d.topics || []);
+  } catch (error) { if (error.name !== 'AbortError' && version === searchVersion) throw error; }
+}
+async function load(){
+  const version = ++loadVersion;
+  const ta = document.getElementById('l1');
+  const before = ta.value;
+  if (l1Saving) return;
+  const r = await request('/memory/api/state');
+  const next = await r.json();
+  if (version !== loadVersion) return;
+  state = next;
+  if (ta.value === before && ta.value === pristine) applyL1(state.l1);
+  document.getElementById('stat').textContent = '共 ' + state.entries.length + ' 条记忆';
+  await runSearch();
+}
+
+function editEntry(id){
+  const e = state.entries.find(x => x.id === id);
+  if (!e) return;
+  const el = document.getElementById("it_" + id);
+  el.innerHTML = '<textarea id="ea_' + esc(id) + '">' + esc(e.text) + '</textarea>' +
+    '<div class="row" style="margin-top:6px">' +
+    '<button class="primary" onclick="saveEntry(decodeURIComponent(\'' + actionId(id) + '\'))">保存</button>' +
+    '<button onclick="load()">取消</button></div>';
+}
+
+async function saveEntry(id){
+  const editor = document.getElementById('ea_' + id);
+  if (!editor || editor.dataset.saving) return;
+  const submitted = editor.value;
+  const text = submitted.trim();
+  if (!text) return;
+  editor.dataset.saving = '1';
+  try {
+    await request('/memory/api/entries?id=' + encodeURIComponent(id), {
+      method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({text})
+    });
+    const entry = state.entries.find(x => x.id === id);
+    if (entry) entry.text = text;
+    if (editor.isConnected && editor.value === submitted) await load();
+  } finally { delete editor.dataset.saving; }
+}
+
+async function del(id){
+  if(!confirm("删除这条记忆？")) return;
+  await request("/memory/api/entries?id=" + encodeURIComponent(id), { method: "DELETE" });
+  await load();
+}
+
+
+let exportScope = "lite";
+
+function showExportScope(){
+  document.getElementById("exportStep1").style.display = "block";
+  document.getElementById("exportStep2").style.display = "none";
+}
+
+function openExportPicker(){
+  exportScope = "lite";
+  showExportScope();
+  document.getElementById("exportPicker").style.display = "flex";
+}
+
+function closeExportPicker(){
+  document.getElementById("exportPicker").style.display = "none";
+}
+
+function pickExportScope(scope){
+  exportScope = scope === "full" ? "full" : "lite";
+  document.getElementById("exportStep1").style.display = "none";
+  document.getElementById("exportStep2").style.display = "block";
+  document.getElementById("exportScopeHint").textContent = exportScope === "full"
+    ? "完整版：包含 Journal、Reminders、原始会话和别名/检索配置，文件会大很多。"
+    : "轻量版：L1、事实条目、专题卡、路由索引。";
+}
+
+async function doExport(dir){
+  closeExportPicker();
+  const dmsg = document.getElementById("dmsg");
+  dmsg.textContent = "导出中…";
+  try {
+    const r = await request("/memory/api/export?save=1&scope=" + exportScope + "&dir=" + encodeURIComponent(dir));
+    const j = await r.json();
+    if (!j || !j.ok || !j.path) {
+      dmsg.textContent = "当前版本还不支持保存到文件，重启 App 后再试。";
+      return;
+    }
+    const scopeLabel = exportScope === "full" ? "完整版" : "轻量版";
+    dmsg.innerHTML = '已保存' + scopeLabel + '：<span style="user-select:all;word-break:break-all">' + esc(j.path) +
+      '</span><br><span class="muted">' + (j.bytes ? (Math.round(j.bytes / 1024) + ' KB；') : '') +
+      '长按路径可复制；在文件管理器里按这个路径找。</span>';
+    try { await navigator.clipboard.writeText(j.path); } catch { /* 剪贴板不可用时路径已显示 */ }
+  } catch (err) {
+    dmsg.textContent = "导出失败：" + err.message;
+  }
+}
+
+async function importAll(input){
+  const file = input.files && input.files[0];
+  if (!file) return;
+  if (!confirm("导入会覆盖当前记忆（原数据会先备份），继续？")) { input.value = ""; return; }
+  const text = await file.text();
+  const r = await request("/memory/api/import", { method: "POST", body: text });
+  const j = await r.json();
+  input.value = "";
+  if (j.ok) {
+    topicEditors.clear();
+    document.getElementById('topics').textContent = '';
+    document.getElementById("dmsg").textContent = "已导入 " + j.counts.entries + " 条 / " + j.counts.topics + " 卡";
+    await load(); await loadTopics();
+  } else {
+    document.getElementById("dmsg").textContent = "导入失败：" + (j.error || "未知错误");
+  }
+}
+
+document.getElementById("l1").addEventListener("input", updateSave);
+load();
+loadTopics();
+</script></body></html>

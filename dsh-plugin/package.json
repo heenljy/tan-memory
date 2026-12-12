@@ -1,0 +1,39 @@
+{
+  "name": "tan-memory-dsh",
+  "version": "1.2.2",
+  "private": true,
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "description": "DSH (DeepSeek Harness) plugin: brings tan-memory into the harness 鈥?memory tools, L1 section, and a Memory settings page.",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "LICENSE",
+    "vendor"
+  ],
+  "scripts": {
+    "pack:tgz": "bash pack.sh"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-settings"
+      ]
+    }
+  }
+}
