@@ -1,0 +1,23 @@
+{
+  "generatedAt": "2026-12-12",
+  "packages": {
+    "tan-memory": {
+      "version": "0.4.2",
+      "url": "https://github.com/heenljy/tan-memory/releases/download/v0.4.2/tan-memory-0.4.2.tgz",
+      "sha256": "9dec203c9918f0df37f40548e98f6f2cc06cac78c8449c96e3f08ec72df74706",
+      "size": 154749
+    },
+    "dsh-memory": {
+      "version": "0.8.3",
+      "url": "https://github.com/heenljy/tan-memory/releases/download/v0.4.2/dsh-memory-0.8.3.tgz",
+      "sha256": "c4bd4688594c6248fa8e477c1a682f3882cad147403a17d247ca0016e0b13142",
+      "size": 118883
+    },
+    "tan-memory-dsh": {
+      "version": "1.2.4",
+      "url": "https://github.com/heenljy/tan-memory/releases/download/v0.4.2/tan-memory-dsh-1.2.4.tgz",
+      "sha256": "37da96dfdff4d2c56a125701810484420a7b005cd9757c41b08f069b66fcdaac",
+      "size": 123480
+    }
+  }
+}
