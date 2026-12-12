@@ -7,6 +7,8 @@ OUT_DIR="${1:-$ROOT/../dist}"
 VERSION="$(node -e "process.stdout.write(require('$HERE/package.json').version)" 2>/dev/null \
   || sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "$HERE/package.json" | head -1)"
 
+. "$ROOT/scripts/reproducible-pack.sh"
+
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 
@@ -23,12 +25,15 @@ cp -f "$ROOT/src/engine.js" "$STAGE/package/vendor/tan-memory/src/engine.js"
 cp -f "$ROOT/src/ui.html" "$STAGE/package/vendor/tan-memory/src/ui.html"
 cp -f "$ROOT/src/recall.js" "$STAGE/package/vendor/tan-memory/src/recall.js"
 
-mkdir -p "$OUT_DIR"
+find "$STAGE" -type d -exec chmod 755 {} +
+find "$STAGE" -type f -exec chmod 644 {} +
+
 OUT="$OUT_DIR/tan-memory-dsh-$VERSION.tgz"
-tar -czf "$OUT" -C "$STAGE" package
+EPOCH="$(repro_pack "$OUT" "$STAGE" package)"
 
 echo "packed: $OUT"
 echo "version: $VERSION"
+echo "epoch: $EPOCH"
 echo "members:"
 tar -tzf "$OUT" | sed 's/^/  /'
 echo "sha256:"

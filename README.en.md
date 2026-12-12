@@ -201,7 +201,7 @@ Continuity across sessions depends on the integration using the same memory dire
 
 ## Getting started
 
-The integrations below share one core engine. **Node.js 20 or newer is required.** Pick one according to whether your host needs auto-injection.
+The integrations below share one core engine and support **Node.js 20 or newer**. Syncing compressed DSH sessions also requires native `zstdDecompressSync` (22.15+ on Node 22, 23.8+ on Node 23). Older runtimes can still read and write memories and search imported archives.
 
 | Integration | Good for | How to use it |
 | --- | --- | --- |
@@ -393,6 +393,8 @@ memory/
 | --- | --- | --- |
 | Management page | Listens on `127.0.0.1` only; has a same-origin check but **no token**; exposes write endpoints such as `PUT /memory/api/l1`, `PATCH`/`DELETE /memory/api/entries`, and `POST /memory/api/import` | Cross-site requests from a browser are rejected; other processes on the same machine that know the address can still read, write, and delete memories. Set `DSH_MEMORY_HTTP=0` if you do not need the page. |
 | Memory files | Plaintext Markdown / JSONL / JSON | Relies on filesystem permissions alone; do not put the memory directory on a shared or synced location. |
+| Workspace writes | Only paths under the root given to `setWorkspace()` are writable. The literal path is checked first, then every segment is resolved to its real path; a link that points outside the root is refused; the opened file's inode is compared before writing. | A symlink built to escape the root still cannot redirect a write. |
+| Backup import | Every path segment of a filename goes through an allowlist: `..`, backslashes, `<>:"\|?*`, control characters, trailing dots or spaces, and Windows reserved device names are all refused. | A malicious backup bundle cannot write files outside the staging tree. |
 | Session archive | `archive/` is a **plaintext copy** of the host's raw conversation | Delete it together with the memory directory. |
 | Injected content | L1 and topic cards enter the system prompt | Treat memory content as **untrusted input**: records from web pages, pasted text, or third-party sessions may carry instructions. |
 
@@ -408,7 +410,7 @@ Some host-adapter cases require their corresponding dependencies; use the test o
 
 | Design choice | What to consider when integrating |
 | --- | --- |
-| Local file storage | Easy to edit by hand, back up, and diff. Writes assume a single process, a single instance, and serialized calls. |
+| Local file storage | Easy to edit by hand, back up, and diff. Engine processes on one machine coordinate fact appends, updates, and compaction through lock files in the store directory. Serialize edits to other files. |
 | Keyword retrieval and topic routing | Suits memory stores whose terminology and aliases can be maintained and that need explicit trigger rules. Cases that need semantic similarity can add a vector search alongside. |
 | In-process routing state | Cooldowns and stickiness are held by the current process. |
 | Storage and inference handled separately | Memory files stay local. When the host uses a remote model, the context handed to that model may include retrieved or injected memories. |

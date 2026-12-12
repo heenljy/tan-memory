@@ -396,15 +396,31 @@ function pickExportScope(scope){
 async function doExport(dir){
   closeExportPicker();
   const dmsg = document.getElementById("dmsg");
+  const scope = exportScope;
   dmsg.textContent = "导出中…";
   try {
-    const r = await request("/memory/api/export?save=1&scope=" + exportScope + "&dir=" + encodeURIComponent(dir));
+    const r = await request("/memory/api/export?save=1&scope=" + scope + "&dir=" + encodeURIComponent(dir));
+    if (/^attachment\b/i.test(r.headers.get("content-disposition") || "")) {
+      const blobUrl = URL.createObjectURL(await r.blob());
+      const link = document.createElement("a");
+      try {
+        link.href = blobUrl;
+        link.download = "dsh-memory-" + scope + "-" + Date.now() + ".json";
+        document.body.appendChild(link);
+        link.click();
+        dmsg.textContent = "已开始下载 " + link.download;
+      } finally {
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+      }
+      return;
+    }
     const j = await r.json();
     if (!j || !j.ok || !j.path) {
       dmsg.textContent = "当前版本还不支持保存到文件，重启 App 后再试。";
       return;
     }
-    const scopeLabel = exportScope === "full" ? "完整版" : "轻量版";
+    const scopeLabel = scope === "full" ? "完整版" : "轻量版";
     dmsg.innerHTML = '已保存' + scopeLabel + '：<span style="user-select:all;word-break:break-all">' + esc(j.path) +
       '</span><br><span class="muted">' + (j.bytes ? (Math.round(j.bytes / 1024) + ' KB；') : '') +
       '长按路径可复制；在文件管理器里按这个路径找。</span>';

@@ -13,20 +13,20 @@ echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":
   | docker run --rm -i tan-memory
 ```
 
-应当返回一行：
+响应中的 `serverInfo.version` 应与构建目录里的 `package.json` 一致。例如，构建 0.4.0 时会收到：
 
 ```json
-{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"tan-memory","version":"0.2.4"}}}
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"tan-memory","version":"0.4.0"}}}
 ```
 
-然后进程保持驻留（等 stdin 下一行），这是正常的——MCP 是长连接协议。
+管道关闭 stdin 后容器会退出。连接 MCP 客户端时，进程会随 stdin 保持运行。
 
 ## 几个约定
 
 | 项 | 值 | 原因 |
 |---|---|---|
 | 基础镜像 | `node:22-alpine` | 包声明 `engines: node >=20`；alpine 体积小 |
-| 版本 | `ARG VERSION=0.2.4` | 镜像可复现；发新版时一起改 |
+| 版本 | 构建上下文中的 `package.json` | 直接运行同一工作树的 CLI、适配器和引擎，可检查尚未发布的改动 |
 | 记忆目录 | `ENV TAN_MEMORY_HOME=/data` | 挂在镜像层外，重建容器不丢数据 |
 | 入口 | `ENTRYPOINT ["tan-memory", "mcp"]` | stdin/stdout 直接走 JSON-RPC |
 

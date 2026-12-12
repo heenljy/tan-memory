@@ -54,6 +54,22 @@ test('tools/list 返回标准 JSON Schema', async () => {
   assert.deepEqual(search.inputSchema.required, ['query'])
 })
 
+test('tools/list 把数组元素的必填字段放在父对象上，并保留可选字段和对象约束', async () => {
+  const { lines } = await runSession([{ jsonrpc: '2.0', id: 1, method: 'tools/list' }])
+  const schemas = new Map(lines[0].result.tools.map(tool => [tool.name, tool.inputSchema]))
+  const retag = schemas.get('memory_retag')
+  assert.deepEqual(retag.required, ['items'])
+  const item = retag.properties.items.items
+  assert.deepEqual(item.required, ['id'])
+  assert.deepEqual(item.properties.id, { type: 'string' })
+  assert.deepEqual(item.properties.routes, { type: 'array', items: { type: 'string' } })
+  assert.equal(item.additionalProperties, false)
+
+  const journalEntry = schemas.get('journal_write').properties.entries.items
+  assert.equal(journalEntry.additionalProperties, true)
+  assert.equal(journalEntry.required, undefined)
+})
+
 test('tools/call 写入并检索到记忆', async () => {
   const { lines, home } = await runSession([
     { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} },
