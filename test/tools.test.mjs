@@ -29,6 +29,22 @@ test('注册 16 个工具', () => {
   ])
 })
 
+test('注册日志逐项对应当前宿主实际收到的工具', (t) => {
+  const messages = []
+  t.mock.method(process.stderr, 'write', (line) => {
+    messages.push(String(line))
+    return true
+  })
+  for (const toolsExclude of [[], ['memory_group', 'memory_stats']]) {
+    const mounted = fakeHost(E, home, { toolsExclude })
+    const names = mounted.tools.map(tool => tool.name)
+    assert.ok(names.includes('memory_recall'))
+    assert.ok(toolsExclude.every(name => !names.includes(name)))
+    const logs = messages.splice(0).filter(line => line.includes('tools registered'))
+    assert.deepEqual(logs, ['[tan-memory] tools registered (' + names.length + '): ' + names.join(', ') + '\n'])
+  }
+})
+
 test('四段注入：L1(200) / 路由(201) / 节奏(202) / 收束(203)', () => {
   const names = host.sections.map((section) => section.name + '@' + section.order)
   assert.deepEqual(names, ['memory:l1@200', 'memory:route@201', 'memory:cadence@202', 'memory:consolidate@203'])

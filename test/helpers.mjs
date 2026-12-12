@@ -36,7 +36,7 @@ export async function loadEngine(home) {
  * 假宿主：收集工具与 section，模拟 cordis 的最小表面。
  * http: false —— 不起管理页端口，测试进程能正常退出。
  */
-export function fakeHost(engine, home) {
+export function fakeHost(engine, home, options = {}) {
   const tools = []
   const sections = []
   const handlers = new Map()
@@ -62,7 +62,7 @@ export function fakeHost(engine, home) {
       inject: () => {},
       effect: () => {},
     },
-    { http: false },
+    { ...options, http: false },
   )
   const byName = new Map(tools.map((tool) => [tool.name, tool]))
   return {

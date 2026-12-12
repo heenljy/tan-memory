@@ -2,7 +2,7 @@
 
 [中文](README.md) | **English**
 
-[![tan-memory MCP server](https://glama.ai/mcp/servers/heenljy/tan-memory/badges/score.svg)](https://glama.ai/mcp/servers/heenljy/tan-memory)
+[![tan-memory MCP server](https://glama.ai/mcp/servers/heenljy/tan-memory/badges/score.svg)](https://glama.ai/mcp/servers/heenljy/tan-memory) [![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/heenljy/tan-memory) [![Tan Memory MCP on mcprush](https://mcprush.com/badge/tan-memory-mcp/compact.svg)](https://mcprush.com/to/tan-memory-mcp?ref=badge)
 
 **A local memory system that grows with you: zero dependencies, data never leaves your device, auditable.**
 

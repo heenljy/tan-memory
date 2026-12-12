@@ -785,7 +785,6 @@ function ensureRollingSnapshot() {
  * 只想改 status/superseded_by 这类单字段时仍用这个，避免重写正文。
  */
 function patchTopicMeta(id, patch) {
-  topicPath(id)
   const file = topicPath(id)
   const raw = fs.readFileSync(file, 'utf8')
   const m = TOPIC_HEADER.exec(raw)
@@ -811,7 +810,6 @@ function patchTopicMeta(id, patch) {
 
 /** 只换正文，front matter 原样保留。 */
 function updateTopicBody(id, body) {
-  topicPath(id)
   const file = topicPath(id)
   const raw = fs.readFileSync(file, 'utf8')
   const m = TOPIC_HEADER.exec(raw)
@@ -1137,8 +1135,7 @@ function rewriteEntries(updates, incrementRefs = false) {
     if (!prev || prev.deleted) continue
     const next = { ...prev, ...update }
     if (incrementRefs) next.refs = (Number(prev.refs) || 0) + 1
-    // 只认内容字段：updateEntries 当前唯一用途是 refs 累加（检索命中）。
-    // 无条件刷新会让「每搜一次，所有命中条目都变成刚改过」，导出/合并时误判谁更新。
+    // 仅内容字段更新会刷新时间戳；检索累加 refs 和 memory_retag 修改 routes 均保留原时间。
     if (CONTENT_KEYS.some((key) => key in update)) next.updated_at = new Date().toISOString()
     byId.set(update.id, next)
     changed = true
@@ -2269,15 +2266,15 @@ function locateHit(text, tokens, idf) {
   return { terms, span: { start: best.pos, end: best.pos + best.term.length } }
 }
 
-/** 以命中点为中心切 600 字窗口；命中在边缘时保证整段命中词可见。 */
+/** 以命中点为中心截取摘要；命中段超过窗口时扩到整段长度。 */
 function windowAround(body, span, size = TOPIC_SNIPPET_CHARS) {
   const len = body.length
-  const hitLen = Math.max(1, span.end - span.start)
-  const half = Math.floor(size / 2)
+  const windowSize = Math.max(size, span.end - span.start)
+  const half = Math.floor(windowSize / 2)
   let start = Math.max(0, span.start - half)
-  let end = Math.min(len, start + size)
+  let end = Math.min(len, start + windowSize)
   if (end < span.end) end = Math.min(len, span.end)
-  start = Math.max(0, end - size)
+  start = Math.max(0, end - windowSize)
   const prefix = start > 0 ? '…' : ''
   const suffix = end < len ? '…' : ''
   return { text: prefix + body.slice(start, end) + suffix, cut: start > 0 || end < len }
@@ -2855,7 +2852,7 @@ function routeAliasVariants(userText) {
  * D · 零命中补扫：常规 routeMatch 为 null 时，用 weak_words + aliases 扩展词取 top-1。
  * 只返回低置信 hit，由 routeComposeFallback 压到 ≤200 字。
  */
-function routeFallbackMatch(userText, cfg, excludeCardId = null) {
+function routeFallbackMatch(userText, cfg) {
   if (routeOption(cfg, 'routeFallback', true) === false) return null
   // 全局否定优先：补扫也不许顶上（section 层已拦，这里是防御）。
   const globalBad = routeGlobalNegated(userText, cfg)
@@ -2885,7 +2882,6 @@ function routeFallbackMatch(userText, cfg, excludeCardId = null) {
         for (const cid of cards.keys()) if (cid.startsWith(hubId + '-') && !ids.includes(cid)) ids.push(cid)
       }
       for (const id of ids) {
-        if (excludeCardId && id === excludeCardId) continue
         const card = cards.get(id)
         if (!card || card.searchable === false) continue
         // 补扫同样不吃推断卡与被覆盖卡（「旧版/以前怎么写」例外）。
@@ -3914,12 +3910,15 @@ export function mount(host, opts = {}) {
   // 按 profile 裁剪工具：chat 只保留日常检索/写入，维护类（stats/sync/restore）不挂。
   // 用黑名单而不是白名单——插件升级新增工具时默认仍会注册，不会漏挂。
   const excludeTools = new Set(Array.isArray(opts.toolsExclude) ? opts.toolsExclude.map(String) : [])
+  const registeredTools = []
   const registerTool = (descriptor) => {
     if (excludeTools.has(String(descriptor && descriptor.name))) {
       log('tool skipped by profile:', descriptor.name)
       return undefined
     }
-    return host.tools.register(descriptor)
+    const result = host.tools.register(descriptor)
+    registeredTools.push(descriptor.name)
+    return result
   }
   ensureStore()
   log('store ready at', DIR)
@@ -4134,7 +4133,7 @@ export function mount(host, opts = {}) {
                 return routeComposeSticky(sticky, MIN_STICKY_CHARS)
               }
               // 7) 无 sticky 才补扫；补扫不设 sticky，避免把低置信卡黏住。
-              const fb = routeFallbackMatch(entry.text, cfg, null)
+              const fb = routeFallbackMatch(entry.text, cfg)
               if (!fb) {
                 lastRouteKind = 'miss'
                 return ''
@@ -6070,7 +6069,7 @@ export function mount(host, opts = {}) {
   if (typeof host.effect === 'function') host.effect(() => dispose)
   else if (typeof host.on === 'function') host.on('dispose', dispose)
 
-  log('tools registered: memory_search, memory_get, memory_add, memory_forget, memory_restore, memory_stats, session_sync, memory_summarize, session_search, session_get, journal_recall, journal_write')
+  log('tools registered (' + registeredTools.length + '): ' + registeredTools.join(', '))
   if (process.env.DSH_MEMORY_MAINT_ONCE === '1') runMaintenance(true)
 }
 

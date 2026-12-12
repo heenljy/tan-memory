@@ -1,6 +1,6 @@
 {
   "name": "tan-memory",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "mcpName": "io.github.heenljy/tan-memory",
   "description": "Local, auditable long-term memory for AI agents: every fact traces back to the sentence it came from. Plain Markdown/JSONL, zero-dependency core; runs as a library, an MCP server, a CLI, or a host plugin.",
   "type": "module",
