@@ -9,6 +9,33 @@ VERSION="$(node -e "process.stdout.write(require('$HERE/package.json').version)"
 
 . "$ROOT/scripts/reproducible-pack.sh"
 
+
+ALLOWED_TOP="package.json index.js README.md pack.sh"
+ALLOWED_DOCS=""
+check_whitelist() {
+  local bad=()
+  while IFS= read -r -d '' f; do
+    local n; n="$(basename "$f")"
+    case " $ALLOWED_TOP " in *" $n "*) ;; *) bad+=("$n") ;; esac
+  done < <(find "$HERE" -maxdepth 1 -mindepth 1 -print0)
+  local docs_bad=()
+  if [ -d "$HERE/docs" ]; then
+    while IFS= read -r -d '' f; do
+      local n; n="$(basename "$f")"
+      case " $ALLOWED_DOCS " in *" $n "*) ;; *) docs_bad+=("$n") ;; esac
+    done < <(find "$HERE/docs" -maxdepth 1 -mindepth 1 -print0)
+  fi
+  if [ "${#bad[@]}" -gt 0 ] || [ "${#docs_bad[@]}" -gt 0 ]; then
+    echo "!! 插件目录里有名单外的文件：" >&2
+    [ "${#bad[@]}" -gt 0 ] && printf '     顶层: %s\n' "${bad[*]}" >&2
+    [ "${#docs_bad[@]}" -gt 0 ] && printf '     docs/: %s\n' "${docs_bad[*]}" >&2
+    echo "   该进包 → 加进 ALLOWED_TOP / ALLOWED_DOCS；不该进包 → 移出目录。" >&2
+    exit 1
+  fi
+  echo "whitelist: ok (${#bad[@]} unexpected top-level, ${#docs_bad[@]} unexpected docs)"
+}
+check_whitelist
+
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 
@@ -19,9 +46,7 @@ cp -f "$HERE/README.md" "$STAGE/package/" 2>/dev/null || true
 cp -f "$ROOT/LICENSE" "$STAGE/package/LICENSE"
 
 mkdir -p "$STAGE/package/vendor/tan-memory/src" "$STAGE/package/vendor/tan-memory/adapters"
-cp -f "$ROOT/src/engine.js" "$STAGE/package/vendor/tan-memory/src/engine.js"
-cp -f "$ROOT/src/ui.html" "$STAGE/package/vendor/tan-memory/src/ui.html"
-cp -f "$ROOT/src/recall.js" "$STAGE/package/vendor/tan-memory/src/recall.js"
+cp -f "$ROOT"/src/*.js "$ROOT/src/ui.html" "$STAGE/package/vendor/tan-memory/src/"
 cp -f "$ROOT/adapters/dsh.js" "$STAGE/package/vendor/tan-memory/adapters/dsh.js"
 cp -f "$ROOT/package.json" "$STAGE/package/vendor/tan-memory/package.json"
 

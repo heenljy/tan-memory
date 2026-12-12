@@ -13,7 +13,7 @@ test('engine.js 只 import Node 内置模块', () => {
   const specifiers = [...source.matchAll(/^import\s+.*?from\s+['"](.+?)['"]/gm)].map((m) => m[1])
   assert.ok(specifiers.length > 0)
   for (const specifier of specifiers) {
-    assert.ok(specifier.startsWith('node:'), '意外依赖：' + specifier)
+    assert.ok(specifier.startsWith('node:') || /^\.\/[a-z-]+\.js$/.test(specifier), '意外依赖：' + specifier)
   }
 })
 

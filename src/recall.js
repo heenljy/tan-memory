@@ -31,9 +31,10 @@ export function recallAll(engine, query, opts = {}) {
 
   const queryText = (engine.stripRelativeWords(engine.stripDateTokens(q)) || q).trim().toLowerCase()
   const cfg = engine.readRetrievalConfig()
-  const entries = engine.readEntries().filter((e) => !String(e.superseded_by || '').trim())
-  const topics = engine.listTopics().filter((t) => t.searchable !== false
-    && (force || (!String(t.superseded_by || '').trim() && t.status !== 'archived')))
+  const view = engine.visibleStore()
+  const entries = force ? view.allEntries : view.entries
+  const topics = (force ? view.allTopics : view.topics).filter(t => t.searchable !== false && (!opts.scope || t.scope === opts.scope) &&
+    (!opts.project || t.project===opts.project) && (!opts.route || t.routes?.includes(opts.route)))
   const idf = engine.makeIdf(tokens, entries, topics, alias)
 
   // 卡：正文打分 + 索引关键词通道
@@ -102,14 +103,9 @@ export function recallAll(engine, query, opts = {}) {
   }
 
   // 条目
-  const entryRows = []
-  for (const e of entries) {
-    if (opts.scope && e.scope !== opts.scope) continue
-    const s = engine.scoreEntry(e, tokens, idf, queryText, cfg)
-    if (s.c >= 0.34 || s.exact) entryRows.push({ id: e.id, text: e.text, scope: e.scope, created_at: e.created_at, updated_at: e.updated_at, relevance: Math.round(s.c * 1000) / 1000 })
-  }
-  entryRows.sort((a, b) => b.relevance - a.relevance)
-  const entryHits = entryRows.slice(0, limit)
+  const entryHits = engine.rankFacts(entries, { ...opts, query:q }).slice(0,limit).map(({e,c}) => ({
+    id:e.id, text:e.text, scope:e.scope, created_at:e.created_at, updated_at:e.updated_at, relevance:Math.round(c*1000)/1000
+  }))
 
   // journal：有回指词时取相关的两条；没有就给最近一条，标明「未必相关」。
   // 聚合工具的意义是「四个源都看一眼」，空着一路会让人以为那路没记。

@@ -89,6 +89,7 @@ mark{background:#fde68a;color:#111;padding:0 1px;border-radius:2px}
   <div id="list"></div>
 </section>
 
+<!-- tan-memory-store-v5 -->
 <script>
 const DEFAULT_L1 = "# 核心记忆\n\n（空。偏好与原则会在对话中逐渐累积。）";
 let state = { l1: "", entries: [] };
@@ -131,6 +132,7 @@ function updateSave(){
 }
 
 let l1Saving = false;
+let l1Fingerprint;
 async function saveL1(){
   if (l1Saving) return;
   l1Saving = true;
@@ -139,7 +141,8 @@ async function saveL1(){
   const ta = document.getElementById('l1');
   const submitted = ta.value;
   const body = submitted.trim() === '' ? DEFAULT_L1 : submitted;
-  await request('/memory/api/l1', { method: 'PUT', body });
+  const saved = await request('/memory/api/l1', { method: 'PUT', headers:{'If-Match':l1Fingerprint}, body });
+  l1Fingerprint = (await saved.json()).fingerprint;
   state.l1 = body;
   pristine = submitted;
   updateSave();
@@ -147,6 +150,7 @@ async function saveL1(){
   setTimeout(() => document.getElementById('l1msg').textContent = '', 2500);
   } finally { l1Saving = false; updateSave(); }
 }
+
 
 /* ── 专题摘要 ── */
 async function loadTopics(){
@@ -238,6 +242,7 @@ async function toggleTopic(id){
     const t = await r.json();
     if (!ta.isConnected) return;
     ta.value = t.body || '';
+    ta.dataset.revision = String(t.revision);
     ta.dataset.pristine = ta.value;
     ta.dataset.loaded = '1';
   } finally { delete ta.dataset.loading; ta.disabled = false; }
@@ -256,7 +261,8 @@ async function saveTopic(id){
   ta.dataset.saving = '1';
   const submitted = ta.value;
   try {
-  await request('/memory/api/topics?id=' + encodeURIComponent(id), { method: 'PUT', body: submitted });
+  await request('/memory/api/topics?id=' + encodeURIComponent(id), { method: 'PUT', headers:{'If-Match':ta.dataset.revision}, body: submitted });
+  ta.dataset.revision = String(Number(ta.dataset.revision)+1);
   if (!ta.isConnected) return;
   document.getElementById('tm_' + id).textContent = '已保存';
   ta.dataset.pristine = submitted;
@@ -328,8 +334,8 @@ async function load(){
   const next = await r.json();
   if (version !== loadVersion) return;
   state = next;
-  if (ta.value === before && ta.value === pristine) applyL1(state.l1);
-  document.getElementById('stat').textContent = '共 ' + state.entries.length + ' 条记忆';
+  if (ta.value === before && ta.value === pristine) { applyL1(state.l1); l1Fingerprint = state.fingerprint; }
+  document.getElementById('stat').textContent = '可见事实 ' + state.visible + ' 条，库存 ' + state.inventory + ' 条';
   await runSearch();
 }
 

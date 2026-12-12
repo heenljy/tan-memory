@@ -84,12 +84,12 @@ test('initialize 返回 serverInfo 并下发会话 id', async () => {
   }
 })
 
-test('tools/list 返回 16 个工具', async () => {
+test('tools/list 返回 17 个工具', async () => {
   const s = await startServer()
   try {
     const res = await fetch(`http://127.0.0.1:${s.port}/mcp`, rpc({ jsonrpc: '2.0', id: 2, method: 'tools/list' }))
     const body = await res.json()
-    assert.equal(body.result.tools.length, 16)
+    assert.equal(body.result.tools.length, 17)
     assert.ok(body.result.tools.some((t) => t.name === 'memory_search'))
   } finally {
     s.cleanup()

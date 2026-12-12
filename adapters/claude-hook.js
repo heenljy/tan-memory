@@ -14,7 +14,8 @@
  *
  * 刻意 fail-open：记忆库坏了也绝不能把对话卡住。
  */
-import { routeMatch, routeCompose } from '../src/engine.js'
+import fs from 'node:fs'
+import { routeMatch, routeCompose, ensureStore, storePaths } from '../src/engine.js'
 
 const MAX_CHARS = Number(process.env.TAN_MEMORY_HOOK_MAX_CHARS || 600)
 const DEADLINE_MS = Number(process.env.TAN_MEMORY_HOOK_TIMEOUT_MS || 4000)
@@ -57,6 +58,8 @@ async function buildContext() {
   const prompt = typeof payload?.prompt === 'string' ? payload.prompt : ''
   if (prompt.trim().length < 2) return ''
 
+  if (!fs.existsSync(storePaths().dir)) return ''
+  ensureStore()
   const hit = routeMatch(prompt)
   if (!hit) return ''
 

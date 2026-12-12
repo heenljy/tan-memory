@@ -1,0 +1,26 @@
+[
+  {
+    "before": "85°C",
+    "after": "95°C"
+  },
+  {
+    "before": "85°C",
+    "after": "85°F"
+  },
+  {
+    "before": "85mW",
+    "after": "85MW"
+  },
+  {
+    "before": "1.25",
+    "after": "12.5"
+  },
+  {
+    "before": "允许启动",
+    "after": "不允许启动"
+  },
+  {
+    "before": "启用",
+    "after": "停用"
+  }
+]

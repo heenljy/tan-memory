@@ -29,7 +29,7 @@ test('显式 config 优先于环境变量，越界报错带来源', async () => 
   const host = fakeHost(engine, home)
   assert.ok(host.tools.some((tool) => tool.name === 'workspace_write'), '设了根就该注册')
   // 桌面/无工作区是 16 个工具；设了工作区就多一个 workspace_write，共 17 个。
-  assert.equal(host.tools.length, 17)
+  assert.equal(host.tools.length, 18)
 
   const ok = await host.call('workspace_write', { path: path.join(rootB, 'a.txt'), content: 'hi' })
   assert.equal(ok.ok, true)

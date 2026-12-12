@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import { checkForUpdate } from './update-check.js'
 import http from 'node:http'
 import path from 'node:path'
 import os from 'node:os'
@@ -20,6 +21,12 @@ import zlib from 'node:zlib'
  */
 
 /** DSH 宿主里沿用的插件名；换宿主时由适配器决定对外叫什么。 */
+import { Worker } from 'node:worker_threads'
+import { scanPairs } from './maintenance.js'
+import { digest, sameContext, fingerprint, createRelations, relationView, activeCard } from './relations.js'
+import { bestMerge, isCorrection, decisionText, sourceClaims, subject, contextKey, bucketBy, temporary, editedClaims, editEvidence } from './auto-consolidate.js'
+import { createStore, conflict, atomicWrite } from './store.js'
+
 export const PLUGIN_NAME = 'dsh-memory'
 /** cordis 风格的注入声明；非 cordis 宿主可忽略。 */
 export const inject = ['tools', 'systemPrompt']
@@ -169,6 +176,16 @@ const L1_TEMPLATE = `# 核心记忆
 （空。偏好与原则会在对话中逐渐累积。）
 `
 
+function backupLegacyStore() {
+  recoverImport()
+  if (![L1_PATH, ENTRIES_PATH, TOPICS_DIR].some(p => fs.existsSync(p))) return
+  const dest = path.join(DIR,'backups','before-0.5-' + crypto.randomUUID())
+  fs.mkdirSync(dest,{recursive:true})
+  for (const name of ALL_IMPORT_TARGETS) {
+    const src = path.join(DIR,name)
+    if (fs.existsSync(src)) fs.cpSync(src,path.join(dest,name),{recursive:true})
+  }
+}
 function ensureStore() {
   fs.mkdirSync(DIR, { recursive: true })
   withEntriesLock(() => {
@@ -246,16 +263,24 @@ function parseTopicSections(body, id = '') {
 }
 
 function listTopics(includeMetadata = false) {
+  return store.snapshot(()=>{
+    const cards=topicRows(includeMetadata)
+    if (includeMetadata || !cards.some(c=>c.sources.length)) return cards
+    const {drifted}=relationView(readRows(),cards)
+    return cards.map(c=>drifted.has(c.id) ? {...c,status:'review'} : c)
+  })
+}
+function topicRows(includeMetadata) {
   let names = []
   try {
-    names = fs.readdirSync(TOPICS_DIR).filter((n) => n.endsWith('.md'))
+    names = store.names(TOPICS_DIR).filter((n) => n.endsWith('.md'))
   } catch {
     return []
   }
   return names
     .map((n) => {
       const id = n.slice(0, -3)
-      const raw = fs.readFileSync(path.join(TOPICS_DIR, n), 'utf8')
+      const raw = store.read(path.join(TOPICS_DIR, n))
       const m = TOPIC_HEADER.exec(raw)
       const meta = Object.create(null)
       if (m) {
@@ -266,9 +291,23 @@ function listTopics(includeMetadata = false) {
       }
       const body = m ? raw.slice(m[0].length) : raw
       const sections = parseTopicSections(body, id)
+      let sourceError
+      function refs(key) {
+        try {
+          const items=JSON.parse(meta[key] || '[]')
+          if (!Array.isArray(items) || items.some(ref=>!ref || typeof ref.id!=='string')) throw Error('Invalid references')
+          return items
+        } catch { sourceError='Invalid '+key+' for '+id; return [] }
+      }
+      const sources=refs('sources'), history=refs('source_history')
+      const damaged=sourceError && !['archived','deleted'].includes(meta.status) && !meta.superseded_by
+      if (damaged) meta.auto_refresh_pending='true'
       return {
         id,
         ...(includeMetadata ? { metadata: meta } : {}),
+        revision: Number(meta.revision || 0),
+        sources,source_history:history,...(sourceError && {source_error:sourceError}),
+        project: meta.project || '',
         title: meta.title || id,
         scope: meta.scope || '',
         searchable: meta.searchable !== 'false',
@@ -280,7 +319,7 @@ function listTopics(includeMetadata = false) {
         merged_from: meta.merged_from || '',
         conflict: meta.conflict || '',
         volatility: meta.volatility || '',
-        status: meta.status || '',
+        status: damaged ? 'review' : meta.status || '',
         created_at: meta.created_at || '',
         updated_at: meta.updated_at || '',
         routes: parseRoutes(meta.routes),
@@ -317,13 +356,14 @@ function parseRoutes(value) {
  * 只覆盖 id/title/scope/created_at/updated_at/routes；routes 缺省时沿用旧值。
  * 旧实现只写 5 个字段，更新卡会把元数据冲掉（2026-11-29 修复）。
  */
-function writeTopic({ id, title, scope, body, created_at, updated_at, routes, strongWords }) {
+function writeTopic(args) { return withEntriesLock(() => writeTopicLocked(args)) }
+function writeTopicLocked({ id, title, scope, body, created_at, updated_at, routes, strongWords }) {
   const now = new Date().toISOString()
   const topicId = id || 'topic_' + crypto.randomUUID().slice(0, 8)
   const file = topicPath(topicId) // Validate before reading or writing any state.
   const meta = new Map()
   try {
-    const raw = fs.readFileSync(file, 'utf8')
+    const raw = store.read(file)
     const m = TOPIC_HEADER.exec(raw)
     if (m) {
       for (const line of m[1].split('\n')) {
@@ -335,6 +375,7 @@ function writeTopic({ id, title, scope, body, created_at, updated_at, routes, st
     /* 新卡：没有旧 frontmatter */
   }
   const clean = (v) => String(v ?? '').replace(/[\r\n]/g, ' ')
+  meta.set('revision', Number(meta.get('revision') || 0) + 1)
   meta.set('id', clean(topicId))
   meta.set('title', clean(title))
   meta.set('scope', clean(scope || '杂项'))
@@ -354,7 +395,7 @@ function writeTopic({ id, title, scope, body, created_at, updated_at, routes, st
   if (nextStrong.length) meta.set('strong_words', '[' + nextStrong.join(', ') + ']')
   const fm = '---\n' + [...meta.entries()].map(([k, v]) => k + ': ' + v).join('\n') + '\n---\n'
   fs.mkdirSync(TOPICS_DIR, { recursive: true })
-  fs.writeFileSync(file, fm + String(body ?? ''), 'utf8')
+  store.write(file, fm + String(body ?? ''))
   return topicId
 }
 
@@ -366,7 +407,8 @@ function writeTopic({ id, title, scope, body, created_at, updated_at, routes, st
  * - routes 为空或指向不存在的 domain/topic → 进 inbox/待归类
  * - 写 .tmp → 解析校验 + 集合覆盖校验 → rename 原子覆盖
  */
-function syncIndexCards() {
+function syncIndexCards() { return withEntriesLock(syncIndexLocked) }
+function syncIndexLocked() {
   const raw = fs.readFileSync(ROUTE_INDEX_PATH, 'utf8')
   const lines = raw.split('\n')
   const parsed = parseTopicIndex(raw)
@@ -464,10 +506,9 @@ function syncIndexCards() {
 
 
 
-  const tmp = ROUTE_INDEX_PATH + '.tmp'
-  fs.writeFileSync(tmp, nextRaw, 'utf8')
+
   try {
-    const check = parseTopicIndex(fs.readFileSync(tmp, 'utf8'))
+    const check = parseTopicIndex(nextRaw)
     if (!check.domains.length) throw new Error('索引解析为空，放弃写入')
     const SEP = '\u0000'
     const wantPairs = new Set()
@@ -488,10 +529,9 @@ function syncIndexCards() {
     const uncovered = [...allCardIds].filter((id) => !covered.has(id))
     if (uncovered.length) throw new Error('索引未覆盖卡: ' + uncovered.join(','))
   } catch (err) {
-    try { fs.unlinkSync(tmp) } catch { /* ignore */ }
     throw err
   }
-  fs.renameSync(tmp, ROUTE_INDEX_PATH)
+  store.write(ROUTE_INDEX_PATH, nextRaw)
   routeIndexCache.key = ''
   routeIndexCache.value = null
   return { ok: true, inbox: inboxCards }
@@ -785,8 +825,12 @@ function ensureRollingSnapshot() {
  * 只想改 status/superseded_by 这类单字段时仍用这个，避免重写正文。
  */
 function patchTopicMeta(id, patch) {
+  if (['sources','source_history','revision'].some(k => k in patch)) throw Error('Use consolidation for source metadata')
+  return withEntriesLock(() => patchMetaLocked(id, { ...patch, revision: readTopic(id).revision + 1 }))
+}
+function patchMetaLocked(id, patch) {
   const file = topicPath(id)
-  const raw = fs.readFileSync(file, 'utf8')
+  const raw = store.read(file)
   const m = TOPIC_HEADER.exec(raw)
   if (!m) throw new Error('no front matter: ' + id)
   const lines = m[1].split(/\r?\n/)
@@ -804,18 +848,13 @@ function patchTopicMeta(id, patch) {
     next.push(key + ': ' + String(value).replace(/[\r\n]/g, ' '))
   }
   const body = raw.slice(m[0].length)
-  fs.writeFileSync(file, '---\n' + next.join('\n') + '\n---\n' + body, 'utf8')
+  store.write(file, '---\n' + next.join('\n') + '\n---\n' + body)
   return id
 }
 
 /** 只换正文，front matter 原样保留。 */
 function updateTopicBody(id, body) {
-  const file = topicPath(id)
-  const raw = fs.readFileSync(file, 'utf8')
-  const m = TOPIC_HEADER.exec(raw)
-  if (!m) throw new Error('no front matter: ' + id)
-  fs.writeFileSync(file, m[0] + String(body ?? ''), 'utf8')
-  return id
+  return withEntriesLock(() => { const card = readTopic(id); return writeTopic({ ...card, body }) })
 }
 
 
@@ -855,10 +894,32 @@ function validateBundle(b) {
       ids.add(row.id)
     }
   }
+  if (b.entryHistory !== undefined) {
+    if (typeof b.entryHistory !== 'string') throw Error('invalid entry history')
+    const latest = new Map()
+    for (const line of b.entryHistory.split('\n').filter(l => l.trim())) {
+      const row = JSON.parse(line)
+      if (!validId(row.id) || (!row.deleted && typeof row.text !== 'string')) throw Error('invalid historical row')
+      latest.set(row.id,row)
+    }
+    const active = [...latest.values()].filter(e=>!e.deleted)
+    if (active.length !== b.entries.length || b.entries.some(e=>latest.get(e.id)?.deleted || latest.get(e.id)?.text !== e.text)) throw Error('entry history conflicts with entries')
+  }
   for (const e of b.entries) {
     if (typeof e.text !== 'string') throw new Error('entry text required')
   }
+  if (b.consolidationOps !== undefined && (!Array.isArray(b.consolidationOps) || b.consolidationOps.some(pair =>
+    !Array.isArray(pair) || typeof pair[0] !== 'string' || typeof pair[1]?.request !== 'string' || !validId(pair[1]?.result?.id)))) throw Error('invalid consolidation receipts')
+  const owned = new Set()
   for (const t of b.topics) {
+    for (const field of ['sources','source_history']) {
+      const refs = JSON.parse(t.metadata?.[field] || '[]')
+      if (!Array.isArray(refs) || refs.some(r => !r || !validId(r.id) || typeof r.fingerprint !== 'string')) throw Error('invalid card sources')
+      if (field === 'sources') for (const ref of refs) {
+        if (owned.has(ref.id)) throw Error('duplicate source ownership')
+        owned.add(ref.id)
+      }
+    }
     if (typeof t.title !== 'string' || typeof t.body !== 'string'
       || (t.scope !== undefined && typeof t.scope !== 'string')) throw new Error('invalid topic')
     if (t.metadata !== undefined && (!t.metadata || typeof t.metadata !== 'object' || Array.isArray(t.metadata)
@@ -943,7 +1004,7 @@ function importBundle(bundle) {
     fs.mkdirSync(path.join(stage, 'old'))
     if (hasRouteIndex) fs.writeFileSync(path.join(stage, 'new', ROUTE_INDEX_FILE), bundle.routeIndex, 'utf8')
     fs.writeFileSync(path.join(stage, 'new', 'l1.md'), bundle.l1, 'utf8')
-    fs.writeFileSync(path.join(stage, 'new', 'memories.jsonl'), bundle.entries.map(e => JSON.stringify(e)).join('\n') + '\n', 'utf8')
+    fs.writeFileSync(path.join(stage, 'new', 'memories.jsonl'), bundle.entryHistory ?? (bundle.entries.map(e => JSON.stringify(e)).join('\n') + '\n'), 'utf8')
     for (const t of bundle.topics) {
       const now = new Date().toISOString()
       const meta = { ...t.metadata, id: t.id, title: t.title.replace(/[\r\n]/g, ' '),
@@ -994,6 +1055,7 @@ function importBundle(bundle) {
       fs.renameSync(path.join(stage, 'new', name), path.join(DIR, name))
     }
     fs.unlinkSync(IMPORT_JOURNAL) // Commit point; later cleanup must not roll back.
+    atomicWrite(path.join(DIR,'.consolidation-ops'),JSON.stringify(bundle.consolidationOps || []))
     routeIndexCache.value = null
     if (bundle.archive !== undefined) {
       DOC_CACHE.clear()
@@ -1028,10 +1090,11 @@ function readL1() {
 
 
 
-function readEntries() {
+function readEntries() { return store.snapshot(readRows) }
+function readRows() {
   let raw = ''
   try {
-    raw = fs.readFileSync(ENTRIES_PATH, 'utf8')
+    raw = store.read(ENTRIES_PATH)
   } catch {
     return []
   }
@@ -1059,7 +1122,9 @@ function readEntries() {
 // equal tickets are ordered by their unique suffix. Each process only releases
 // its own files; a killed process's uniquely named tickets can be safely reaped.
 const lockSleep = new Int32Array(new SharedArrayBuffer(4))
-function withEntriesLock(action) {
+const store = createStore(() => DIR, bakeryLock, importBundle, backupLegacyStore)
+const withEntriesLock = store.transaction
+function bakeryLock(action) {
   const dir = path.join(DIR, '.entry-locks')
   fs.mkdirSync(dir, { recursive: true })
   const owner = process.pid + '-' + crypto.randomUUID()
@@ -1096,7 +1161,16 @@ function withEntriesLock(action) {
 }
 
 function appendEntry(entry) {
-  withEntriesLock(() => fs.appendFileSync(ENTRIES_PATH, JSON.stringify(entry) + '\n', 'utf8'))
+  return withEntriesLock(() => {
+    const prev = readEntries().find(e => e.id === entry.id)
+    const next = { ...entry }
+    const owner = prev && next.deleted ? visibleStore().owners.get(prev.id) : null
+    const changes = new Map()
+    if (prev) captureSourceChange(changes, prev, next)
+    const restored = owner && prev.superseded_by === owner.id ? JSON.stringify({...prev,superseded_by:''})+'\n' : ''
+    store.write(ENTRIES_PATH, store.read(ENTRIES_PATH) + restored + JSON.stringify(next) + '\n')
+    refreshChangedCards(changes)
+  })
 }
 
 /**
@@ -1115,8 +1189,8 @@ function updateEntries(updates) {
   return withEntriesLock(() => rewriteEntries(updates))
 }
 
-function rewriteEntries(updates, incrementRefs = false) {
-  const raw = fs.readFileSync(ENTRIES_PATH, 'utf8')
+function rewriteEntries(updates, incrementRefs = false, projection = false) {
+  const raw = store.read(ENTRIES_PATH)
   const byId = new Map()
   const order = []
   const lastLive = new Map()
@@ -1130,13 +1204,15 @@ function rewriteEntries(updates, incrementRefs = false) {
     byId.set(e.id, e)
   }
   let changed = false
+  const cardChanges = new Map()
   for (const update of updates) {
     const prev = byId.get(update.id)
     if (!prev || prev.deleted) continue
     const next = { ...prev, ...update }
     if (incrementRefs) next.refs = (Number(prev.refs) || 0) + 1
     // 仅内容字段更新会刷新时间戳；检索累加 refs 和 memory_retag 修改 routes 均保留原时间。
-    if (CONTENT_KEYS.some((key) => key in update)) next.updated_at = new Date().toISOString()
+    if (CONTENT_KEYS.some(key => prev[key] !== next[key])) next.updated_at = new Date().toISOString()
+    if (!incrementRefs && !projection) captureSourceChange(cardChanges, prev, next)
     byId.set(update.id, next)
     changed = true
   }
@@ -1149,13 +1225,401 @@ function rewriteEntries(updates, incrementRefs = false) {
   const counts = { before: raw.split('\n').filter(Boolean).length, after: text.split('\n').filter(Boolean).length }
   if (!changed && text === raw) return counts
 
-  const tmp = ENTRIES_PATH + '.tmp'
-  fs.writeFileSync(tmp, text, 'utf8')
-  fs.renameSync(tmp, ENTRIES_PATH)
+  store.write(ENTRIES_PATH, text)
+  refreshChangedCards(cardChanges)
   return counts
 }
 
 /** 活动条目保留最新版，可恢复的删除条目保留正文与删除标记。 */
+let lastConflictSignature = ''
+function noteConflicts(conflicts) {
+  if (!conflicts || !conflicts.length) { lastConflictSignature = ''; return }
+  const signature = conflicts.map(c => c.source + '>' + c.dropped).sort().join('|')
+  if (signature === lastConflictSignature) return
+  lastConflictSignature = signature
+  for (const c of conflicts) log('conflicting source owner:', c.source, 'kept', c.kept, 'dropped', c.dropped)
+}
+function visibleStore() {
+  const view = store.snapshot(() => relationView(readRows(), topicRows(true)))
+  noteConflicts(view.conflicts)
+  return view
+}
+function operations() {
+  try { return new Map(JSON.parse(store.read(path.join(DIR, '.consolidation-ops')))) }
+  catch (err) { if (err.code === 'ENOENT') return new Map(); throw err }
+}
+const relations = createRelations({
+  transaction: withEntriesLock, view: visibleStore, patch: patchMetaLocked, claims:sourceClaims,
+  projectRows: rows => rows.length && rewriteEntries(rows, false, true),
+  writeTopic, update: updateEntries, index: () => fs.existsSync(ROUTE_INDEX_PATH) && syncIndexCards(),
+  backup: () => {
+    const dest = path.join(DIR, 'backups', 'migration-' + crypto.randomUUID())
+    fs.mkdirSync(dest, { recursive: true })
+    fs.cpSync(TOPICS_DIR, path.join(dest, 'topics'), { recursive: true })
+    fs.copyFileSync(ENTRIES_PATH, path.join(dest, 'memories.jsonl'))
+  },
+  ledger: op => operations().get(op),
+  record: writeReceipt, operations, recordBatch:writeReceipts
+})
+const invalidateSource = relations.invalidate
+function factKeys(input) {
+  const keys = {}
+  for (const key of ['subject','aspect']) if (typeof input[key] === 'string' && input[key].trim()) keys[key] = input[key].trim().slice(0,120)
+  if (input.change === 'correction') keys.change = input.change
+  return keys
+}
+function autoEnabled() { return readRetrievalConfig()?.autoConsolidate?.enabled !== false }
+function currentFacts(v) {
+  return v.allEntries.filter(e=>!e.archived && !['archived','superseded','deleted'].includes(e.state) &&
+    (!e.superseded_by || e.superseded_by === v.owners.get(e.id)?.id))
+}
+function writeReceipt(op,value) { writeReceipts([[op,value]]) }
+function writeReceipts(items) {
+  const receipts = operations()
+  for (const [op,value] of items) receipts.set(op,value)
+  const autos = [...receipts.keys()].filter(key=>key.startsWith('auto-'))
+  for (const key of autos.slice(0,-50)) receipts.delete(key)
+  store.write(path.join(DIR,'.consolidation-ops'), JSON.stringify([...receipts]))
+}
+function captureSourceChange(changes,prev,next) {
+  if (fingerprint(prev) === fingerprint(next) && sameContext(prev,next) && prev.archived===next.archived &&
+      prev.superseded_by===next.superseded_by && !next.deleted) return
+  const v=visibleStore(), card=v.owners.get(prev.id)
+  if (next.text && prev.text!==next.text) {
+    if (next.claims_text!==next.text && prev.claims) {
+      next.claims=editedClaims(prev,next)
+      next.claims_text=next.text
+    }
+    next.fact_history=priorVersions(prev)
+  }
+  if (!card && prev.superseded_by) {
+    const base=v.allEntries.find(e=>e.id===prev.superseded_by)
+    if (base?.claims) {
+      if (!changes.evidence) changes.evidence=[]
+      changes.evidence.push({baseId:base.id,prev,next})
+      if (!sameContext(base,next) && !next.deleted && next.superseded_by===base.id) next.superseded_by=''
+    }
+  }
+  if (!card || !activeCard(card) || !autoEnabled()) { invalidateSource(prev,next); return }
+  if (!changes.has(card.id)) changes.set(card.id,{card,removed:new Map()})
+  const replaced = next.superseded_by && next.superseded_by !== card.id
+  if (replaced || next.deleted || next.archived || next.state === 'archived' || !sameContext(prev,next)) {
+    changes.get(card.id).removed.set(prev.id,replaced ? next.superseded_by : '')
+    if (next.superseded_by === card.id) next.superseded_by = ''
+  }
+}
+function refreshChangedCards(changes) {
+  if (changes.evidence?.length) {
+    for (const {baseId,prev,next} of changes.evidence) {
+      const base=readRows().find(e=>e.id===baseId)
+      const update=base && editEvidence(base,prev,next)
+      if (update) rewriteEntries([update])
+    }
+  }
+  if (!changes.size) return
+  const rows = new Map(readRows().map(e=>[e.id,e]))
+  for (const {card,removed} of changes.values()) {
+    const ids = card.sources.map(ref=>removed.has(ref.id) ? removed.get(ref.id) : ref.id).filter(Boolean)
+    publishAutoCard(card,[...new Set(ids)].map(id=>rows.get(id)).filter(Boolean))
+  }
+}
+function publishAutoCard(card,rows,title) {
+  if (!rows.length) return invalidateEmptyCard(card)
+  relations.commitBatch([cardDraft(card,rows,title)])
+}
+function cardTextForUpdate(card) {
+  // Source-derived aliases are regenerated from the current facts. Keep the
+  // authored sections, including event notes, in their original order.
+  const oldText=card.sources.map(s=>s.text).join('\n')
+  return card.body.replace(/^## 别名[ \t]*\r?\n([\s\S]*?)(?=^## |(?![\s\S]))/gm,(_,block)=>{
+    const aliases=block.trim().split(/[\/／\n]/u).map(t=>t.trim()).filter(t=>t && !oldText.includes(t))
+    return aliases.length ? '## 别名\n'+aliases.join(' / ')+'\n\n' : ''
+  }).trim()
+}
+function cardDraft(card,rows,title) {
+  const first = rows[0]
+  // Generated cards keep one paragraph per fact. On migration an authored
+  // paragraph containing the old fact verbatim can be updated in place.
+  let body = rows.map(e=>e.text).join('\n\n')
+  if (card && card.status!=='review') {
+    const main = cardTextForUpdate(card)
+    if (!card.sources.length && main.trim()) body=[main,body].join('\n\n')
+    const current = new Map(rows.map(e=>[e.id,e]))
+    let patched = main
+    let covered = true
+    for (const ref of card.sources) {
+      const replacement = current.get(ref.id)?.text || ''
+      if (replacement === ref.text) continue
+      if (!patched.includes(ref.text)) { covered=false; break }
+      patched = patched.replaceAll(ref.text,()=>replacement)
+    }
+    if (covered && card.sources.length) {
+      const previous = new Set(card.sources.map(ref=>ref.id))
+      const additions = rows.filter(e=>!previous.has(e.id)).map(e=>e.text)
+      const lastSection = [...patched.matchAll(/^## (.+)$/gm)].at(-1)?.[1]
+      if (additions.length && TOPIC_LAYER_SECTIONS.has(lastSection)) additions.unshift('## 事实')
+      body = [patched.trim(), ...additions].filter(Boolean).join('\n\n') || body
+    }
+  }
+  return {id:card?.id,title:card?.title || title,scope:first.scope || '个人',project:first.project || '',
+    routes:card?.routes?.length ? card.routes : first.routes,body,source_ids:rows.map(e=>e.id)}
+}
+function invalidateEmptyCard(card) {
+  const preview = relations.run({id:card.id,action:'preview',source_ids:[]})
+  relations.run({id:card.id,action:'undo',source_ids:[],token:preview.token,opId:preview.opId})
+}
+function factVersion(e) { return digest(JSON.stringify([fingerprint(e),contextKey(e),e.claims,e.fact_history])) }
+function priorVersions(e) {
+  return [...(e.fact_history || []),{id:e.id,text:e.text,version:fingerprint(e),claims:sourceClaims(e)}]
+}
+function applyFactMerge({base,plan},incoming,v) {
+  const history = priorVersions(base)
+  const {strength,...projection} = plan
+  rewriteEntries([{id:base.id,...projection,fact_history:history},{id:incoming.id,superseded_by:base.id}],false,true)
+  const owner = v.owners.get(base.id)
+  if (activeCard(owner)) refreshChangedCards(new Map([[owner.id,{card:owner,removed:new Map()}]]))
+  const op = 'auto-'+crypto.randomUUID()
+  writeReceipt(op,{request:'merge',created_at:new Date().toISOString(),result:{id:base.id,source:incoming.id,card:owner?.id,
+    before:factVersion(base),after:factVersion({...base,...projection,fact_history:history}),sourceVersion:factVersion(incoming),claims:projection.claims.map(c=>c.id),
+    prior:{text:base.text,subject:base.subject,importance:base.importance,claims:base.claims,claims_text:base.claims_text,fact_history:base.fact_history}}})
+  return {...base,...projection,fact_history:history}
+}
+
+// Internal recovery. Later edits or a changed ownership chain always win.
+export function undoAutoOperation(op) {
+  return withEntriesLock(()=>{
+    const item=operations().get(op)
+    if (!item || item.undone) return false
+    if (item.priorCard) {
+      const prior=item.priorCard, v=visibleStore()
+      const card=v.allTopics.find(c=>c.id===prior.id)
+      if (!card || card.revision!==item.result.revision) return false
+      if (!prior.revision) invalidateEmptyCard(card)
+      else {
+        const facts=new Map(currentFacts(v).map(e=>[e.id,e]))
+        if (prior.sources.some(s=>!facts.has(s.id) || fingerprint(facts.get(s.id))!==s.fingerprint)) return false
+        const args={id:card.id,body:prior.body,title:prior.title,scope:prior.scope,project:prior.project,
+          routes:prior.routes,source_ids:prior.sources.map(s=>s.id)}
+        const preview=relations.run({...args,action:'preview'})
+        relations.run({...args,action:'commit',opId:preview.opId,token:preview.token})
+      }
+      writeReceipt(op,{...item,undone:true})
+      return true
+    }
+    if (item.request!=='merge') return false
+    const v=visibleStore(), {id,source,after,prior}=item.result
+    const base=v.allEntries.find(e=>e.id===id), absorbed=v.allEntries.find(e=>e.id===source)
+    if (!base || !absorbed || factVersion(base)!==after || factVersion(absorbed)!==item.result.sourceVersion || absorbed.superseded_by!==id ||
+        (base.superseded_by && base.superseded_by!==v.owners.get(id)?.id)) return false
+    rewriteEntries([{id,subject:undefined,importance:undefined,claims:undefined,claims_text:undefined,fact_history:undefined,...prior},
+      {id:source,superseded_by:''}],false,true)
+    const owner=v.owners.get(id)
+    if (owner) refreshChangedCards(new Map([[owner.id,{card:owner,removed:new Map()}]]))
+    writeReceipt(op,{...item,undone:true})
+    return true
+  })
+}
+
+function consolidate(args) {
+  if (args.action !== 'undo_auto') return relations.run(args)
+  const {opId,request_id:requestId} = args
+  const id = args.id || args.source_id
+  if (!opId && (!id || !requestId)) throw conflict('undo_auto requires opId or a fact ID and request_id')
+  if (requestId !== undefined && (typeof requestId!=='string' || !requestId.trim() || requestId.length>200)) throw conflict('Invalid undo request ID')
+  return withEntriesLock(()=>{
+    const ledger=operations(), key=requestId && 'undo-'+digest(requestId)
+    const request=digest(JSON.stringify([id || '',opId || '']))
+    const prior=key && ledger.get(key)
+    if (prior) {
+      if (prior.request!==request) throw conflict('Undo request ID reused')
+      return prior.result
+    }
+    // Map insertion order is commit order and also orders pre-timestamp receipts.
+    const selected=opId || [...ledger].reverse().find(([,r])=>r.request==='merge' && !r.undone &&
+      (r.result.id===id || r.result.source===id))?.[0]
+    const receipt=ledger.get(selected)
+    if (!receipt || receipt.request!=='merge' || (id && id!==receipt.result.id && id!==receipt.result.source))
+      throw conflict('No matching automatic fact merge')
+    const undone=Boolean(receipt.undone || undoAutoOperation(selected))
+    const result={id:receipt.result.id,opId:selected,undone}
+    if (!undone) {
+      const reason='Fact or source changed since automatic merge'
+      if (!key) throw conflict(reason)
+      result.reason=reason
+    }
+    if (key) writeReceipt(key,{request,result})
+    return result
+  })
+}
+
+function blockedCardSources(view) {
+  const blocked=new Map()
+  for (const card of view.allTopics) {
+    if (card.metadata.auto_refresh_failed==='true') {
+      try {
+        for (const [id,version] of JSON.parse(card.metadata.auto_blocked_sources || '[]')) blocked.set(id,version)
+      } catch {
+        for (const ref of card.source_history.filter(s=>s.reason==='refresh failed')) blocked.set(ref.id,true)
+      }
+    }
+    if (pendingRefresh(card)) {
+      for (const ref of card.sources) blocked.set(ref.id,true)
+      try {
+        for (const id of JSON.parse(card.metadata.auto_refresh_ids || '[]')) blocked.set(id,true)
+      } catch { /* retryCard preserves the malformed record for diagnosis */ }
+    }
+  }
+  return e=>blocked.has(e.id) && (blocked.get(e.id)===true || blocked.get(e.id)===fingerprint(e))
+}
+
+function organizeFacts(scan, view=visibleStore(), selected=view.entries) {
+  const blocked=blockedCardSources(view)
+  const related = new Map()
+  for (const [a,b] of scan.pairs) {
+    if (!related.has(b)) related.set(b,[])
+    if (!related.has(a)) related.set(a,[])
+    related.get(b).push(a); related.get(a).push(b)
+  }
+  const groups = bucketBy(selected.filter(e=>!blocked(e)),contextKey)
+  const owned = bucketBy(currentFacts(view).filter(e=>view.owners.has(e.id) && !blocked(e)),contextKey)
+  const drafts=[]
+  let budget=10, merged=0, cards=0, pending=false, mergeMs=0, cardMs=0
+  for (const entries of groups.values()) {
+    const byId=new Map(), bySubject=new Map(), byText=new Map()
+    const start=performance.now()
+    let unfinished=false
+    const prior=owned.get(contextKey(entries[0])) || []
+    for (const row of [...prior,...entries.filter(e=>!view.owners.has(e.id))]) {
+      const key=subject(row)
+      const textKey=decisionText(row.text) || row.text
+      const candidates=new Set([...(byText.get(textKey) || []),...(key ? bySubject.get(key) || [] : []),
+        ...(related.get(row.id) || [])].map(id=>byId.get(id)).filter(Boolean))
+      const match=!view.owners.has(row.id) && bestMerge(isCorrection(row) ? byId.values() : candidates,row)
+      if (match) {
+        if (!budget) { pending=true; unfinished=true; break }
+        const updated=applyFactMerge(match,row,view)
+        byId.set(updated.id,updated)
+        if (!byText.has(updated.text)) byText.set(updated.text,[])
+        byText.get(updated.text).push(updated.id)
+        merged++; budget--
+      } else {
+        byId.set(row.id,row)
+        for (const [map,k] of [[byText,textKey],[bySubject,key]]) {
+          if (!k) continue
+          if (!map.has(k)) map.set(k,[])
+          map.get(k).push(row.id)
+        }
+      }
+    }
+    mergeMs+=performance.now()-start
+    if (unfinished) continue
+    const standalone=[...byId.values()].filter(e=>!view.owners.has(e.id))
+    const available=standalone.filter(e=>!temporary(e.text))
+    const threshold=standalone.length>=25
+    const cardStart=performance.now()
+    const groupTitle=routeTitle(entries[0])
+    const tentative=bucketBy(available,e=>cardTitle(e,groupTitle))
+    const partitions=new Map(), loose=[]
+    for (const [title,rows] of tentative) {
+      if (rows.length>1 || view.topics.some(c=>c.title===title && sameContext(c,rows[0]))) partitions.set(title,rows)
+      else loose.push(...rows)
+    }
+    if (loose.length && groupTitle) partitions.set(groupTitle,[...(partitions.get(groupTitle) || []),...loose])
+    let promoted=false
+    for (const [title,rows] of partitions) {
+      if (!title) continue
+      const card=view.topics.find(c=>c.title===title && sameContext(c,rows[0]))
+      if (!card && (!threshold || rows.length<2)) continue
+      if (!promoted && !budget) { pending=true; break }
+      const latest=card && merged ? visibleStore() : view
+      const current=card && latest.allTopics.find(c=>c.id===card.id)
+      const existing=current ? latest.allEntries.filter(e=>latest.owners.get(e.id)?.id===current.id) : []
+      drafts.push(cardDraft(current,[...existing,...rows],title))
+      if (!promoted) { promoted=true; budget-- }
+      cards++
+    }
+    cardMs+=performance.now()-cardStart
+  }
+  const beforePublish=performance.now()
+  relations.commitBatch(drafts)
+  return {merged,cards,pending,mergeMs,cardMs:cardMs+performance.now()-beforePublish}
+}
+
+function routeTitle(e) { return [...(e.routes || [])].sort()[0]?.split('/').pop() || '' }
+function cardTitle(e,fallback) {
+  // Group model/asset instances for reading, while fact matching keeps the full identifier.
+  return e.subject || subject(e).replace(/\s+(?=[\w-]*\d)[A-Z\d_-]{6,}$/iu,'') || fallback
+}
+function organizeOnWrite(entry,view) {
+  if (!autoEnabled() || temporary(entry.text) || (!entry.routes?.length && !subject(entry))) return
+  const rows=view.entries.filter(e=>sameContext(e,entry))
+  if (rows.length>=25) {
+    organizeFacts(scanPairs(rows),view,rows)
+    return
+  }
+  const route=routeTitle(entry)
+  const title=cardTitle(entry,route)
+  const card=view.topics.find(c=>sameContext(c,entry) && c.title===title)
+  if (card && card.sources.length) {
+    const existing=view.allEntries.filter(e=>view.owners.get(e.id)?.id===card.id)
+    publishAutoCard(card,[...existing,entry])
+  }
+}
+function admitFact(entry,requestId) {
+  let pending=[]
+  const result=withEntriesLock(() => {
+    const view=visibleStore()
+    if (autoEnabled()) pending=view.allTopics.filter(pendingRefresh)
+      .sort((a,b)=>(a.metadata.refresh_at || '').localeCompare(b.metadata.refresh_at || '')).slice(0,2).map(c=>c.id)
+    if (!requestId) return admitLocked(entry,view)
+    if (typeof requestId!=='string' || requestId.length>200) throw Error('Invalid write request ID')
+    const op='admit-'+digest(requestId)
+    const request=digest(JSON.stringify([fingerprint(entry),contextKey(entry),factKeys(entry)]))
+    const prior=operations().get(op)
+    if (prior) {
+      if (prior.request!==request) throw conflict('Write request ID reused')
+      return prior.result
+    }
+    const result=admitLocked(entry,view)
+    writeReceipt(op,{request,result})
+    return result
+  })
+  for (const id of pending) {
+    try { retryCard(id,true) } catch (err) { log('post-write card refresh:',id,err.message) }
+  }
+  return result
+}
+function admitLocked(entry,view) {
+  const candidates = currentFacts(view).filter(e => sameContext(e,entry))
+  let hint
+  for (const e of candidates) {
+    if (fingerprint(e) === fingerprint(entry) && (!entry.subject || !e.subject || entry.subject===e.subject) && (!entry.aspect || !e.aspect || entry.aspect===e.aspect)) {
+      rewriteEntries([{ id: e.id, last_ref_at: new Date().toISOString() }], true)
+      return { id: e.id, stored: false }
+    }
+    const score = similarity(e.text, entry.text)
+    if (score >= 0.85 && (!hint || score > hint.similarity || (score === hint.similarity && e.id < hint.id))) hint = { id:e.id, similarity:score }
+  }
+  const match = autoEnabled() && bestMerge(candidates,entry)
+  if (match) {
+    const before = sourceClaims(match.base)
+    const evidence = new Set(before.flatMap(c=>c.evidence))
+    if (match.plan.claims.every((c,i)=>before[i]?.text===c.text) &&
+        (view.allEntries.some(row=>evidence.has(row.id) && row.text===entry.text && row.superseded_by===match.base.id) ||
+         (evidence.has(match.base.id) && match.base.fact_history?.[0]?.text===entry.text)))
+      return {id:match.base.id,stored:false}
+    appendEntry(entry)
+    applyFactMerge(match,entry,view)
+    growthLog('entry',match.base.id,entry.text)
+    return {id:match.base.id,stored:true}
+  }
+  if (temporary(entry.text) && /这次|这一次|本次|仅限此次|this (?:trip|time|occasion)/iu.test(entry.text)) entry.occasion_only=true
+  appendEntry(entry)
+  organizeOnWrite(entry,{...view,entries:[...view.entries,entry],allEntries:[...view.allEntries,entry]})
+  growthLog('entry', entry.id, entry.text)
+  return { id: entry.id, stored: true, ...(hint ? { possible_duplicate:hint } : {}) }
+}
+
 function compactEntries() {
   return withEntriesLock(() => rewriteEntries([]))
 }
@@ -1691,16 +2155,76 @@ function similarity(a, b) {
 }
 
 /** 生成 L1/条目整理草稿（只写草稿，不自动改）。 */
-function writeConsolidationDraft() {
-  const entries = readEntries()
-  const now = Date.now()
-  const dup = []
-  for (let i = 0; i < entries.length; i++) {
-    for (let j = i + 1; j < entries.length; j++) {
-      const sim = similarity(entries[i].text, entries[j].text)
-      if (sim >= 0.7) dup.push({ a: entries[i], b: entries[j], sim: Math.round(sim * 100) / 100 })
-    }
+let priorScan, scanHome
+function pendingRefresh(card) {
+  return card.status==='review' && card.metadata.auto_refresh_pending==='true' && card.metadata.auto_refresh_failed!=='true'
+}
+
+function retryCard(id, pendingOnly) {
+  let revision
+  try {
+    withEntriesLock(()=>{
+      const view=visibleStore(), card=view.allTopics.find(c=>c.id===id)
+      if (!card || card.metadata.auto_refresh_failed==='true' || !autoEnabled()) return
+      const pending=pendingRefresh(card)
+      if (!pending && (pendingOnly || !activeCard(card) ||
+          (!view.drifted.has(id) && card.sources.every(ref=>ref.claims)))) return
+      revision=card.revision
+      if (card.source_error) throw Error(card.source_error)
+      const facts=new Map(currentFacts(view).map(e=>[e.id,e]))
+      const ids=new Set(card.sources.map(s=>s.id))
+      if (pending) {
+        const pendingIds=JSON.parse(card.metadata.auto_refresh_ids || '[]')
+        if (!Array.isArray(pendingIds)) throw Error('Invalid pending source IDs')
+        for (const key of pendingIds) ids.add(key)
+      }
+      const rows=[...ids].map(key=>facts.get(key)).filter(e=>e && e.scope===card.scope &&
+        (e.project || '')===card.project && (!view.owners.has(e.id) || view.owners.get(e.id).id===id))
+      publishAutoCard(card,rows)
+    })
+  } catch (error) {
+    // The failed transaction has unwound. Record the attempt in a new transaction.
+    if (revision===undefined) throw error
+    withEntriesLock(()=>{
+      const v=visibleStore(), card=v.allTopics.find(c=>c.id===id)
+      if (!card || card.revision!==revision) return
+      const count=(Number(card.metadata.refresh_failures) || 0)+1
+      const patch={status:'review',revision:revision+1,auto_refresh_pending:'true',
+        refresh_failures:count,refresh_error:String(error.message).slice(0,300),refresh_at:new Date().toISOString()}
+      if (count>=3) {
+        let pendingIds=[]
+        try { const ids=JSON.parse(card.metadata.auto_refresh_ids || '[]'); if (Array.isArray(ids)) pendingIds=ids } catch {}
+        const released=new Set([...card.sources.map(s=>s.id),...pendingIds])
+        const projections=v.allEntries.filter(e=>e.superseded_by===id)
+        for (const e of projections) released.add(e.id)
+        const history=[...card.source_history,...card.sources.map(ref=>({...ref,reason:'refresh failed'}))]
+        Object.assign(patch,{auto_refresh_pending:'false',auto_refresh_failed:'true',refresh_failures:0,
+          sources:'[]',source_history:JSON.stringify(history),auto_refresh_ids:'[]',
+          auto_blocked_sources:JSON.stringify(v.allEntries.filter(e=>released.has(e.id)).map(e=>[e.id,fingerprint(e)]))})
+        if (card.source_error) patch.auto_failed_metadata=JSON.stringify([card.metadata.sources,card.metadata.source_history])
+        if (projections.length) rewriteEntries(projections.map(e=>({id:e.id,superseded_by:''})),false,true)
+      }
+      patchMetaLocked(id,patch)
+    })
   }
+}
+
+function scanInput() {
+  const v=visibleStore()
+  for (const card of v.allTopics) {
+    if (card.metadata.auto_refresh_failed==='true') continue
+    try {
+      if (autoEnabled() && (pendingRefresh(card) || (activeCard(card) &&
+          (v.drifted.has(card.id) || card.sources.some(ref=>!ref.claims))))) retryCard(card.id,false)
+      else if (v.drifted.has(card.id) && !card.source_error) relations.details(card.id)
+    } catch (err) { log('maintenance card refresh:',card.id,err.message) }
+  }
+  return visibleStore().entries.map(({ id,text }) => ({id,text}))
+}
+function publishDraft(entries, scan) {
+  const byId = new Map(entries.map(e => [e.id,e]))
+  const dup = scan.pairs.map(([a,b,sim]) => ({a:byId.get(a),b:byId.get(b),sim:Math.round(sim*100)/100}))
+  const now = Date.now()
   const stale = entries.filter((e) => {
     const created = Date.parse(e.created_at || '')
     const ref = Date.parse(e.last_ref_at || '')
@@ -1723,13 +2247,13 @@ function writeConsolidationDraft() {
   lines.push('')
   lines.push('## L1 建议')
   lines.push(l1.length > 1200 ? '- L1 已超过 1200 字，建议压缩到 400–800。' : '- L1 长度正常。')
-  fs.writeFileSync(path.join(DIR, 'consolidation-draft.md'), lines.join('\n'), 'utf8')
+  atomicWrite(path.join(DIR, 'consolidation-draft.md'), lines.join('\n'))
 }
 
 /** 从最近会话里按规则抽“用户明确表达”的候选（只写草稿）。 */
 function writeExtractionCandidates() {
   const cutoff = Date.now() - 3 * 86400000
-  const entries = readEntries()
+  const entries = visibleStore().entries
   const existing = entries.map((e) => e.text)
   const picks = []
   for (const it of readArchiveIndex()) {
@@ -1864,7 +2388,7 @@ function archiveOldJournal(days = JOURNAL_ARCHIVE_DAYS) {
   return { archived: move.length }
 }
 
-function runMaintenance(force) {
+function runMaintenance(force, background = false) {
   const now = Date.now()
   if (!force && now - lastMaint < 6 * 3600 * 1000) return
   lastMaint = now
@@ -1872,8 +2396,33 @@ function runMaintenance(force) {
     syncSessions(false)
     snapshotStore('auto')
     writeStats()
-    writeConsolidationDraft()
+    const home = DIR
+    const entries = scanInput()
+    const previous = scanHome === home ? priorScan : undefined
+    function publish(scan) {
+      if (home !== DIR) return
+      return withEntriesLock(() => {
+        const latest = visibleStore().entries
+        if (latest.length !== entries.length || latest.some((e,i) => e.id !== entries[i].id || e.text !== entries[i].text)) return { stale:true }
+        publishDraft(latest,scan)
+        const organized = autoEnabled() ? organizeFacts(scan) : {}
+        priorScan = scan
+        scanHome = home
+        return { metrics:scan.metrics, pairs:scan.pairs, ...organized }
+      })
+    }
     writeExtractionCandidates()
+    if (!background) return publish(scanPairs(entries,previous))
+    const worker = new Worker(new URL('./maintenance.js',import.meta.url), { workerData:{task:'scanPairs',entries,previous} })
+    return new Promise(resolve => {
+      worker.once('message', scan => {
+        try {
+          const result = publish(scan)
+          resolve((result?.stale || result?.pending) && DIR === home ? runMaintenance(true,true) : result)
+        } catch (err) { log('maintenance:',err.message); resolve({error:err.message}) }
+      })
+      worker.once('error', err => { log('maintenance:',err.message); resolve({error:err.message}) })
+    })
     // journal 归档不自动跑：会改索引文件，留给人手动触发（archiveOldJournal(60)）。
     log('maintenance: drafts written')
   } catch (err) {
@@ -1896,13 +2445,12 @@ function growthLog(kind, id, text) {
 
 function writeStats() {
   try {
-    const entries = readEntries()
-    const topics = listTopics()
+    const view = visibleStore(), entries = view.allEntries, topics = view.allTopics
     const byScope = {}
     for (const e of entries) byScope[e.scope || '未标'] = (byScope[e.scope || '未标'] || 0) + 1
     const recent = entries.filter((e) => Date.parse(e.created_at || '') > Date.now() - 7 * 86400000).length
     const refs = entries.reduce((a, e) => a + (Number(e.refs) || 0), 0)
-    fs.writeFileSync(path.join(DIR, 'stats.json'), JSON.stringify({ generated: new Date().toISOString(), entries: entries.length, topics: topics.length, byScope, recent7d: recent, refs }, null, 2), 'utf8')
+    fs.writeFileSync(path.join(DIR, 'stats.json'), JSON.stringify({ generated: new Date().toISOString(), entries: entries.length, topics: topics.length, visible_entries:view.entries.length, visible_topics:view.topics.length, byScope, recent7d: recent, refs }, null, 2), 'utf8')
   } catch { /* 忽略 */ }
 }
 
@@ -2130,6 +2678,27 @@ function scoreTopic(topic, tokens, idf, queryText, extra = []) {
 }
 
 /** 先按门槛筛，再按分数排序，最后做相对截断。 */
+export function rankFacts(entries, args) {
+  const { base, extra, tokens } = expandTokens(args.query || '')
+  if (!tokens.length) return []
+  const corpus = entries.filter(e => (!e.occasion_only || args.force || temporary(args.query || '')) && (!args.scope || e.scope === args.scope) &&
+    (!args.project || e.project === args.project) && (!args.route || e.routes?.includes(args.route)))
+  const idf = new Map()
+  const texts = corpus.map(e => [e.text,e.kind,e.scope].join(' ').toLowerCase())
+  for (const term of new Set(tokens)) {
+    const df = texts.reduce((n,text) => n + Number(text.includes(term)), 0)
+    idf.set(term, Math.log((corpus.length + 1) / (df + 1)) + 1)
+  }
+  const query = (stripDateTokens(args.query) || args.query).trim().toLowerCase()
+  const cfg = readRetrievalConfig()
+  const hits = corpus.map(e => ({ type:'entry', e, canon:e.canon || '', layer:'正文',
+    ...scoreEntry(e,base,idf,query,cfg,extra) })).filter(h => h.c > 0 || h.exact)
+  hits.sort((a,b) => b.c - a.c || b.score - a.score || (a.e.id < b.e.id ? -1 : a.e.id > b.e.id ? 1 : 0))
+  const cutoff = Math.max(0.28, (hits[0]?.c || 0) * RELATIVE_CUTOFF)
+  const qualified = hits.filter(h => h.score >= (hits[0]?.score || 0)*0.65 && (h.exact || (h.c >= cutoff && (h.c >= MIN_COVERAGE || h.matches >= 3))))
+  return qualified.length ? qualified : hits.slice(0,searchV2Enabled(cfg) ? 3 : 2)
+}
+
 function keepHits(hits) {
   // 单/双词命中要求更高；能命中 3 个以上词的，覆盖率可以放宽一点（长查询的常态）。
   const kept = hits.filter((h) => h.c >= MIN_COVERAGE || h.exact || (h.matches >= 3 && h.c >= 0.28))
@@ -2168,7 +2737,7 @@ function routeWantsOld(text) {
 }
 /** 路由可用性：推断卡不注入；被覆盖的卡只在本轮明确问旧版时放行。 */
 function routeCardUsable(card, userText) {
-  if (!card) return false
+  if (!card || ['review','archived'].includes(card.status)) return false
   if (String(card.confidence ?? '') === 'inferred') return false
   if (String(card.superseded_by ?? '').trim() && !routeWantsOld(userText)) return false
   return true
@@ -2343,7 +2912,7 @@ function readRouteIndex() {
   } catch {
     return null
   }
-  const key = stat.mtimeMs + ':' + stat.size
+  const key = DIR + ':' + store.generation() + ':' + stat.mtimeMs + ':' + stat.size
   if (routeIndexCache.value && routeIndexCache.key === key) return routeIndexCache.value
   try {
     const value = parseTopicIndex(fs.readFileSync(ROUTE_INDEX_PATH, 'utf8'))
@@ -2672,7 +3241,8 @@ function routeSingleCharUsable(ch) {
   return true
 }
 
-function routeMatch(userText, agentId) {
+function routeMatch(userText, agentId) { return store.snapshot(() => routeMatchSnapshot(userText, agentId)) }
+function routeMatchSnapshot(userText, agentId) {
   const hay = String(userText || '').toLowerCase().trim()
   if (hay.length < 2) return null
   const index = readRouteIndex()
@@ -2852,7 +3422,8 @@ function routeAliasVariants(userText) {
  * D · 零命中补扫：常规 routeMatch 为 null 时，用 weak_words + aliases 扩展词取 top-1。
  * 只返回低置信 hit，由 routeComposeFallback 压到 ≤200 字。
  */
-function routeFallbackMatch(userText, cfg) {
+function routeFallbackMatch(userText, cfg) { return store.snapshot(() => routeFallbackSnapshot(userText, cfg)) }
+function routeFallbackSnapshot(userText, cfg) {
   if (routeOption(cfg, 'routeFallback', true) === false) return null
   // 全局否定优先：补扫也不许顶上（section 层已拦，这里是防御）。
   const globalBad = routeGlobalNegated(userText, cfg)
@@ -3103,7 +3674,7 @@ function journalRecallText(userText, maxChars = 150) {
   return head + lines.join('\n') + foot
 }
 function journalNoteText(userText, maxChars = 80) {
-  // 有专题命中时：收尾只作附注，取最近一条，不要求回指词（验收 #5「剧情B那事」）。
+  // 有专题命中时，取最近一条收尾作附注，不要求回指词。
   const rows = readJournalRows()
   if (!rows.length) return ''
   const r = rows[0]
@@ -3174,38 +3745,6 @@ function cadenceText(agentId) {
   return (
     '⚠️ 这个窗口已经连续 ' + count + ' 条消息没写 journal。\n' +
     '把「聊到哪、什么没结」写成一句收尾，写完这个计数会清零。'
-  )
-}
-
-// ── 收束提醒 ──────────────────────────────────────────────────
-// 某个归属组里未收束的条目攒够阈值，就在系统提示里提醒一次。
-// 和 cadence 一样只提示、不代劳：写卡和标 superseded 由模型做。
-const CONSOLIDATE_DEFAULT = 25
-
-function consolidationNotice(limit = CONSOLIDATE_DEFAULT) {
-  const n0 = Number(limit || 0)
-  if (n0 <= 0) return ''
-  let rows = []
-  try {
-    rows = readEntries()
-  } catch {
-    return ''
-  }
-  const count = new Map()
-  for (const e of rows) {
-    if (String(e.superseded_by || '').trim()) continue
-    for (const r of Array.isArray(e.routes) ? e.routes : []) {
-      const key = String(r || '').trim()
-      if (!key) continue
-      count.set(key, (count.get(key) || 0) + 1)
-    }
-  }
-  const hot = [...count.entries()].filter(([, c]) => c >= n0).sort((a, b) => b[1] - a[1])
-  if (!hot.length) return ''
-  const parts = hot.map(([r, c]) => r + ' ' + c + ' 条')
-  return (
-    '⚠️ 这些组攒够了该收束：' + parts.join('；') +
-    '。先用 memory_group 看内容，按主题写卡，再把原条目标 superseded。'
   )
 }
 
@@ -3695,7 +4234,7 @@ function routeStickyKey(agentId, cardId) {
 }
 function routeStickyGet(agentId) {
   const prefix = String(agentId) + '|'
-  for (const [key, value] of routeStickyMap) if (key.startsWith(prefix)) return value
+  for (const [key, value] of routeStickyMap) if (key.startsWith(prefix) && store.snapshot(() => { const card = readTopic(value.cardId); return card && card.revision === value.hit.card.revision && routeCardUsable(card,'') })) return value
   return null
 }
 function routeStickyClear(agentId, reason) {
@@ -3911,17 +4450,59 @@ export function mount(host, opts = {}) {
   // 用黑名单而不是白名单——插件升级新增工具时默认仍会注册，不会漏挂。
   const excludeTools = new Set(Array.isArray(opts.toolsExclude) ? opts.toolsExclude.map(String) : [])
   const registeredTools = []
+  // A read can collide with a transaction that lands mid-read. Retry only the
+  // flagged races, and retry outside the ticket so the retry takes a fresh lock
+  // instead of re-entering the one that just conflicted. Semantic 409s (stale
+  // preview, ineligible source, reused op id) are never retried.
+  const RETRY_ROUNDS = 2
+  const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
+  const withRetry = (execute) => async (...args) => {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await execute(...args)
+      } catch (error) {
+        if (!error || error.retriable !== true || attempt >= RETRY_ROUNDS) throw error
+        log('retrying after transient conflict:', error.message)
+        await pause(8 * (attempt + 1))
+      }
+    }
+  }
   const registerTool = (descriptor) => {
     if (excludeTools.has(String(descriptor && descriptor.name))) {
       log('tool skipped by profile:', descriptor.name)
       return undefined
     }
+    // These handlers read an entire record and then replace it. Keep the read and write under one ticket.
+    if (['memory_restore','memory_summarize','memory_forget','memory_retag','memory_get'].includes(descriptor.name)) {
+      const execute = descriptor.execute
+      descriptor.execute = async (...args) => withEntriesLock(() => execute(...args))
+    }
+    if (typeof descriptor.execute === 'function') descriptor.execute = withRetry(descriptor.execute)
     const result = host.tools.register(descriptor)
     registeredTools.push(descriptor.name)
     return result
   }
   ensureStore()
   log('store ready at', DIR)
+
+  /*
+   * 版本检查：每天一次，异步跑，失败静默。
+   * 只提示不升级——Android 侧载和桌面 dsh plugin add 的升级路径不同，
+   * 跨渠道自动升级容易装坏。结果挂到 globalThis 供管理页/诊断读取。
+   */
+  void (async () => {
+    try {
+      const { readFile } = await import('node:fs/promises')
+      const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
+      const found = await checkForUpdate({ home: DIR, pkg })
+      if (found) {
+        globalThis.__tanMemoryUpdate = found
+        log('update available:', found.name, found.current, '->', found.latest)
+      }
+    } catch {
+      // 版本检查是锦上添花，任何失败都不能影响记忆本身
+    }
+  })()
 
   // ── L1 注入 ────────────────────────────────────────────────
   // section() 若返回 disposer，就支持在 L1 改动后重新发布，实现免重启生效。
@@ -4095,6 +4676,11 @@ export function mount(host, opts = {}) {
             }
             const stickyOn = routeStickyTurns(cfg) > 0
             let sticky = stickyOn ? routeStickyGet(agentId) : null
+            if (sticky) {
+              const current = readTopic(sticky.cardId)
+              if (activeCard(current)) sticky.hit = {...sticky.hit,card:current}
+              else { routeStickyClear(agentId,'inactive'); sticky=null }
+            }
             let stickyClearedByNegative = false
 
             // 4) 负关键词清除优先：sticky 卡所在 topic 被否定 → 清 sticky，不注入 sticky。
@@ -4250,6 +4836,12 @@ export function mount(host, opts = {}) {
         log('route: budget total=' + rest + ' ratio=' + ratio + ' cap=' + capChars + ' -> 0 chars')
         return out
       }
+      const pendingHit = entry.sticky?.hit || entry.hit
+      if (pendingHit?.card) {
+        const current = readTopic(pendingHit.card.id)
+        if (!activeCard(current)) { routeSection.text=''; return out }
+        pendingHit.card=current
+      }
       const before = [...String(routeSection.text)].length
       let nextText
       if (entry.sticky) {
@@ -4311,20 +4903,6 @@ export function mount(host, opts = {}) {
   publishCadenceSection()
   log('cadence section published:', typeof disposeCadenceSection === 'function' ? 'reloadable' : 'static')
 
-  // ── 收束段（order 203）：组内条目够了才出现，平时零注入 ─────
-  let disposeConsolidateSection
-  try {
-    disposeConsolidateSection = host.systemPrompt.section({
-      name: 'memory:consolidate',
-      order: 203,
-      text: () => consolidationNotice(CONSOLIDATE_DEFAULT),
-      interpolate: false,
-    })
-    log('consolidate section published (limit=' + CONSOLIDATE_DEFAULT + ')')
-  } catch (err) {
-    log('consolidate section failed:', String(err && err.message))
-  }
-
   // ── 工具：检索 ─────────────────────────────────────────────
   registerTool(
     defineTool({
@@ -4344,6 +4922,7 @@ export function mount(host, opts = {}) {
           enum: ['个人', '项目', '文学宇宙', '工作', '杂项'],
         },
         limit: { type: 'number', description: 'Max results, default 8, max 20. Raise it when the topic spans many entries.' },
+        project: { type:'string' }, route: { type:'string' },
         force: {
           type: 'boolean',
           description:
@@ -4418,8 +4997,10 @@ export function mount(host, opts = {}) {
         }
 
 
-        const allEntries = readEntries()
-        const allTopics = listTopics()
+        const view = visibleStore()
+        const allEntries = force ? view.allEntries : view.entries
+        const allTopics = (force ? view.allTopics : view.topics).filter(t=>(!args.project || t.project===args.project) && (!args.route || t.routes?.includes(args.route)))
+        const facts = rankFacts(allEntries,args)
         const idf = makeIdf(tokens, allEntries, allTopics, alias)
         // 短查询单字兜底只给 v2 用；chars 为空（长查询/纯拉丁）时整条通道关闭。
         const shortChars = v2 ? shortQueryChars(args.query || '') : []
@@ -4432,27 +5013,6 @@ export function mount(host, opts = {}) {
         // 不再出现「同一个词 recall 查得到、search 查不到」。
         const kwHits = []
         const kwIndex = buildKeywordIndex()
-        for (const e of allEntries) {
-          if (!inScope(e.scope)) continue
-          // 被覆盖的条目默认不返回；force:true 才带出来并标 superseded。
-          if (!force && String(e.superseded_by || '').trim()) continue
-          const s = v2 ? scoreEntry(e, base, idf, queryText, retrievalCfg, extra) : scoreEntry(e, tokens, idf, queryText, retrievalCfg)
-          const canon = e.canon || ''
-          let boost = 0
-          if (range) {
-            const day = String(e.created_at || '').slice(0, 10)
-            if (e.kind === 'event' && day && day >= range.from && day <= range.to) boost = 0.12
-            else if (e.kind === 'event' && day && day < range.from) boost = -0.03
-          }
-          if (s.c <= 0 && !s.exact) {
-            if (charCtx) {
-              const p = charCoverage(charCtx.chars, charCtx.idf, (e.text ?? '') + ' ' + (e.kind ?? '') + ' ' + (e.scope ?? ''))
-              if (p >= MIN_PARTIAL) partialHits.push({ type: 'entry', e, ...s, canon, layer: '部分', partial: p, score: p * 0.5 * canonWeight(canon) })
-            }
-            continue
-          }
-          hits.push({ type: 'entry', e, ...s, canon, layer: '正文', score: v2 ? (s.score + boost) * canonWeight(canon) : s.score + boost })
-        }
         for (const t of allTopics) {
           if (!inScope(t.scope) || t.searchable === false) continue
           // 默认跳过被覆盖/已归档的卡；force:true 才返回并在结果里打标。
@@ -4495,7 +5055,7 @@ export function mount(host, opts = {}) {
             }
           }
         }
-        if (hits.length === 0 && partialHits.length === 0 && kwHits.length === 0) {
+        if (!facts.length && hits.length === 0 && partialHits.length === 0 && kwHits.length === 0) {
           return { results: [], idx_version: idxVersion, total_related: 0, returned: 0, hint: '记忆中无命中。涉及具体日期、原话或细节时，请用 session_search（可带 date_from/date_to）检索原文。' }
         }
 
@@ -4534,9 +5094,7 @@ export function mount(host, opts = {}) {
           lowConfidence = true
           partialOnly = true
         }
-        if (!final.length) {
-          return { results: [], idx_version: idxVersion, total_related: 0, returned: 0, hint: '库里没有与这句话字面相近的内容（零重叠）。可以换同义词，或等 B 层原文检索。' }
-        }
+
         if (v2) {
           // 关键词卡不参与 sortCanon 的 canon 排序：它们同分 0.5，按 canon 会把「待确认」的
           // 角色设定卡压到 budget 截断线外。正文排完，关键词卡内部按命中词数排。
@@ -4550,6 +5108,16 @@ export function mount(host, opts = {}) {
           }
         }
 
+        totalRelated += facts.length
+        const merged = []
+        let cardAt = 0, factAt = 0
+        while (merged.length < limit && (cardAt < final.length || factAt < facts.length)) {
+          if (cardAt < final.length && (factAt === facts.length || final[cardAt].score >= facts[factAt].score)) merged.push(final[cardAt++])
+          else merged.push(facts[factAt++])
+        }
+        final = merged
+        partialOnly = partialOnly && !facts.length
+        lowConfidence = final.length > 0 && !final.some(h => h.exact || h.c >= MIN_COVERAGE)
         log('[mem-recall] q="' + String(args.query || '') + '" idx=' + idxVersion + ' top:' + final.map((h) => '(' + (h.type === 'topic' ? h.t.id : h.e.id) + ',' + Math.round(h.score * 1000) / 1000 + ')').join(' ') + ' injected=' + final.length)
 
 
@@ -4683,7 +5251,7 @@ export function mount(host, opts = {}) {
         let kwBudgetCut = 0
         for (let idx = 0; idx < results.length; idx += 1) {
           const r = results[idx]
-          if (r.type === 'entry' && budget.some((p) => p.type === 'topic' && p.text.includes(r.text.slice(0, 24)))) {
+          if (r.type === 'entry' && budget.some((p) => p.type === 'topic' && r.text && p.text.includes(r.text))) {
             deduped += 1
             continue
           }
@@ -4742,6 +5310,7 @@ export function mount(host, opts = {}) {
       parameters: {
         query: { type: 'string', required: true, description: 'Keywords or a natural-language question.' },
         limit: { type: 'number', description: 'Max items per group, default 5, max 10.' },
+        project: { type:'string' }, route: { type:'string' },
         scope: { type: 'string', description: 'Optional scope filter for entries.', enum: ['个人', '项目', '文学宇宙', '工作', '杂项'] },
         force: { type: 'boolean', description: 'Include superseded/archived cards. Use when asking about an older version.' },
       },
@@ -4771,8 +5340,7 @@ export function mount(host, opts = {}) {
           stripRelativeWords,
           stripDateTokens,
           readRetrievalConfig,
-          readEntries,
-          listTopics,
+          visibleStore, rankFacts,
           makeIdf,
           scoreTopicV2,
           scoreEntry,
@@ -4787,10 +5355,22 @@ export function mount(host, opts = {}) {
           unigramMatch,
           readArchiveText,
         }
-        return recallAll(engineApi, args.query, { limit: args.limit, scope: args.scope, force: args.force === true })
+        return recallAll(engineApi, args.query, args)
       },
     }),
   )
+
+  registerTool(defineTool({
+    name: 'memory_consolidate',
+    description: 'Preview the card body and the complete set of explicitly confirmed source IDs. Commit with the same arguments and returned id, opId and token. Omitted current sources are released. Undo releases all sources and marks the card for review. Report legacy links before migrate. Supersede explicitly replaces a fact within the same context.',
+    parameters: { action: { type:'string', required:true, enum:['preview','commit','undo','undo_auto','report','migrate','repair','release','supersede'] },
+      request_id: {type:'string',description:'Stable request ID, required when undo_auto resolves the latest merge by fact ID. Pass opId for an exact undo.'},
+      ...Object.fromEntries(['id','opId','token','title','body','scope','project','source_id','target_id','legacy_target'].map(k => [k,{ type:'string' }])),
+      source_ids: { type:'array', items:{type:'string'}, description:'Every ID explicitly confirmed fully covered.' },
+      routes: { type:'array', items:{type:'string'} } },
+    output: { schema:{type:'object', additionalProperties:true}, render: (_a,v) => [{type:'text',text:JSON.stringify(v)}] },
+    execute: async args => consolidate(args)
+  }))
 
   // ── 工具：写入 ─────────────────────────────────────────────
   registerTool(
@@ -4800,8 +5380,13 @@ export function mount(host, opts = {}) {
         'Record one reusable conclusion as soon as the user states it: a fact, preference, method, decision, naming or convention. ' +
         'Write it the moment it appears — do not wait for the session to wrap up or for the fact to look "stable"; ' +
         'a method the user just taught you is already worth keeping. One conclusion per call, no story, no chronology. ' +
-        'Skip passing moods, guesses, and anything not worth retrieving later.',
+        '同一事项可传稳定的 subject（对象）和 aspect（具体属性）。明确长期更正可传 change=correction，一次性例外在原文中保留时间或场景。后台自动归并。',
       parameters: {
+        project: { type: 'string', description: 'Project identifier' },
+        request_id: {type:'string',description:'Stable ID of the original write when retrying a request.'},
+        subject: {type:'string',description:'Stable, specific subject of this rule, including its applicable context.'},
+        aspect: {type:'string',description:'Property of that subject, for a single conclusion.'},
+        change: {type:'string',enum:['correction'],description:'Only for an explicit enduring correction.'},
         text: { type: 'string', required: true, description: 'One short sentence, <= ' + MAX_ENTRY_CHARS + ' chars.' },
         kind: {
           type: 'string',
@@ -4829,6 +5414,7 @@ export function mount(host, opts = {}) {
           properties: {
             id: { type: 'string', required: true },
             stored: { type: 'boolean', required: true },
+            possible_duplicate: { type: 'object', additionalProperties:false, properties: { id: {type:'string'}, similarity: {type:'number'} } },
           },
         },
         render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
@@ -4840,12 +5426,8 @@ export function mount(host, opts = {}) {
           log(residue)
           throw new Error(residue)
         }
-        const incoming = String(args.text || '').slice(0, MAX_ENTRY_CHARS)
-        const dup = readEntries().find((e) => similarity(e.text, incoming) >= 0.85)
-        if (dup && incoming.trim()) {
-          withEntriesLock(() => rewriteEntries([{ id: dup.id, last_ref_at: new Date().toISOString() }], true))
-          return { id: dup.id, stored: false }
-        }
+        const incoming = String(args.text || '')
+        if (!incoming.trim() || incoming.length > MAX_ENTRY_CHARS) throw Error('Expected 1–' + MAX_ENTRY_CHARS + ' characters')
 
 
 
@@ -4858,6 +5440,8 @@ export function mount(host, opts = {}) {
         const entry = {
           id: 'mem_' + crypto.randomUUID(),
           text: incoming,
+          ...factKeys(args),
+          ...(args.project ? { project:args.project } : {}),
           kind: args.kind ?? 'fact',
           scope: args.scope ?? '个人',
           provenance: 'stated',
@@ -4869,10 +5453,7 @@ export function mount(host, opts = {}) {
           created_at: at,
           updated_at: at,
         }
-        appendEntry(entry)
-        growthLog('entry', entry.id, entry.text)
-        log('added', entry.id)
-        return { id: entry.id, stored: true }
+        return admitFact(entry,args.request_id)
       },
     }),
   )
@@ -4896,7 +5477,7 @@ export function mount(host, opts = {}) {
         },
         render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
       },
-      async execute(args) {
+      execute(args) {
         auditLog('memory_forget', args)
         const exists = readEntries().some((e) => e.id === args.id)
         // 墓碑也是一次状态变更：updated_at 跟 deleted_at 同刻，别让「改过」和「删过」分家。
@@ -4922,7 +5503,7 @@ export function mount(host, opts = {}) {
         },
         render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
       },
-      async execute(args) {
+      execute(args) {
         auditLog('memory_restore', args)
         let last = null
         let deleted = false
@@ -4986,6 +5567,8 @@ export function mount(host, opts = {}) {
           properties: {
             entries: { type: 'number', required: true },
             topics: { type: 'number', required: true },
+            visible_entries: {type:'number'}, visible_topics:{type:'number'}, conflicted_sources:{type:'number'},
+            review_pending:{type:'number'}, refresh_failures:{type:'number'}, degraded_cards:{type:'number'},
             byScope: { type: 'string', required: true },
             recent7d: { type: 'number', required: true },
             refs: { type: 'number', required: true },
@@ -4997,8 +5580,8 @@ export function mount(host, opts = {}) {
       },
       async execute() {
         auditLog('memory_stats', {})
-        const entries = readEntries()
-        const topics = listTopics()
+        const view = visibleStore()
+        const entries = view.allEntries, topics = view.allTopics
         const by = {}
         for (const e of entries) by[e.scope || '未标'] = (by[e.scope || '未标'] || 0) + 1
         const byScope = Object.entries(by).map(([k, v]) => k + ' ' + v).join('；')
@@ -5008,7 +5591,10 @@ export function mount(host, opts = {}) {
         try { archives = readArchiveIndex().length } catch { /* 无存档 */ }
         let auditLines = 0
         try { auditLines = fs.readFileSync(path.join(DIR, 'audit.log'), 'utf8').split('\n').filter(Boolean).length } catch { /* 无日志 */ }
-        return { entries: entries.length, topics: topics.length, byScope, recent7d, refs, archives, auditLines }
+        return { entries: entries.length, topics: topics.length, visible_entries:view.entries.length, visible_topics:view.topics.length, conflicted_sources:(view.conflicts||[]).length,
+          review_pending:topics.filter(pendingRefresh).length,
+          refresh_failures:topics.reduce((n,c)=>n+(Number(c.metadata.refresh_failures)||0),0),
+          degraded_cards:topics.filter(c=>c.metadata.auto_refresh_failed==='true').length, byScope, recent7d, refs, archives, auditLines }
       },
     }),
   )
@@ -5056,7 +5642,7 @@ export function mount(host, opts = {}) {
         },
         render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
       },
-      async execute(args) {
+      execute(args) {
         auditLog('memory_summarize', args)
         const residue = structuralResidueError('memory_summarize', [['title', args.title], ['summary', args.summary]])
         if (residue) {
@@ -5170,7 +5756,7 @@ export function mount(host, opts = {}) {
         },
         render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
       },
-      async execute(args) {
+      execute(args) {
         auditLog('memory_retag', args)
         const list = Array.isArray(args.items) ? args.items : []
         if (!list.length) return { ok: false, changed: 0, skipped: [] }
@@ -5251,8 +5837,7 @@ export function mount(host, opts = {}) {
       },
       async execute(args) {
         auditLog('memory_group', args)
-        const live = readEntries()
-        const cards = listTopics(true).filter((t) => !String(t.superseded_by || '').trim())
+        const { entries:live, topics:cards } = visibleStore()
         const wanted = Array.isArray(args.routes) ? args.routes.map((r) => String(r).trim()).filter(Boolean) : []
 
         if (!wanted.length) {
@@ -5297,6 +5882,7 @@ export function mount(host, opts = {}) {
         'Read one memory item in full by id: a topic card (topic_*) or a fact entry (mem_*). ' +
         'Use it when memory_search returns a topic card clipped with an ellipsis and a "memory_get" hint.',
       parameters: {
+        sources: { type:'boolean', description:'Include current and historical sources' },
         id: { type: 'string', required: true, description: 'id returned by memory_search.' },
       },
       output: {
@@ -5309,6 +5895,7 @@ export function mount(host, opts = {}) {
             title: { type: 'string' },
             text: { type: 'string', required: true },
             chars: { type: 'number', required: true },
+            provenance: {type:'object', additionalProperties:true},
             scope: { type: 'string' },
             updated_at: { type: 'string' },
             kind: { type: 'string' },
@@ -5316,18 +5903,25 @@ export function mount(host, opts = {}) {
         },
         render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
       },
-      async execute(args) {
+      execute(args) {
         auditLog('memory_get', args)
         const id = String(args.id || '')
         const topic = readTopic(id)
         if (topic) {
           const body = String(topic.body || '')
-          return { type: 'topic', id: topic.id, title: topic.title, text: body, chars: body.length, scope: topic.scope, updated_at: topic.updated_at }
+          return { ...(args.sources ? {provenance:relations.details(id)} : {}), type: 'topic', id: topic.id, title: topic.title, text: body, chars: body.length, scope: topic.scope, updated_at: topic.updated_at }
         }
         const entry = readEntries().find((e) => e.id === id)
         if (entry) {
           const text = String(entry.text || '')
-          return { type: 'entry', id: entry.id, text, chars: text.length, scope: entry.scope, kind: entry.kind }
+          let provenance
+          if (args.sources) {
+            const rows=readEntries()
+            provenance={claims:sourceClaims(entry),history:entry.fact_history || [],
+              sources:[{id:entry.id,text:entry.fact_history?.[0]?.text || entry.text},
+                ...rows.filter(e=>e.superseded_by===id).map(e=>({id:e.id,text:e.text}))]}
+          }
+          return { type: 'entry', id: entry.id, text, chars: text.length, scope: entry.scope, kind: entry.kind,...(provenance && {provenance}) }
         }
         throw new Error('memory_get: not found ' + id)
       },
@@ -6049,9 +6643,9 @@ export function mount(host, opts = {}) {
   reconcileManagement()
   let timer, first
   try {
-    timer = setInterval(() => runMaintenance(false), 6 * 3600 * 1000)
+    timer = setInterval(() => runMaintenance(false,true), 6 * 3600 * 1000)
     timer.unref?.()
-    first = setTimeout(() => runMaintenance(false), 60 * 1000)
+    first = setTimeout(() => runMaintenance(false,true), 60 * 1000)
     first.unref?.()
   } catch { /* 定时器不可用时跳过 */ }
   const dispose = () => {
@@ -6082,7 +6676,9 @@ function setupRoutes(webServer, publishSection) {
   const readPage = () => {
     for (const p of uiCandidates()) {
       try {
-        return fs.readFileSync(p, 'utf8')
+        const page = fs.readFileSync(p,'utf8')
+        if (p === path.join(DIR,'ui.html') && !page.includes('tan-memory-store-v5')) continue
+        return page
       } catch {
         /* 下一个候选 */
       }
@@ -6136,12 +6732,13 @@ function setupRoutes(webServer, publishSection) {
         if (req.method === 'GET' && pathname === '/memory/api/state') {
           // 条目按「最近动过」倒序返回：管理页的新旧两版 ui.html 都能吃到这个顺序，
           // 不依赖前端是否带 byTime。refs 累加不刷 updated_at，所以这个顺序稳定。
-          const entries = readEntries().sort((a, b) => {
+          const {view,l1} = store.snapshot(() => ({view:visibleStore(),l1:store.read(L1_PATH)}))
+          const entries = view.entries.sort((a, b) => {
             const ta = String(a.updated_at || a.created_at || '')
             const tb = String(b.updated_at || b.created_at || '')
             return tb.localeCompare(ta)
           })
-          return send(res, 200, { l1: readL1(), entries, entities: readEntities() })
+          return send(res, 200, { l1, fingerprint:digest(l1), entries, inventory:view.allEntries.length, visible:entries.length, entities: readEntities() })
         }
         if (req.method === 'GET' && pathname === '/memory/api/search') {
           const q = url.searchParams.get('q') || ''
@@ -6149,8 +6746,7 @@ function setupRoutes(webServer, publishSection) {
           if (!tokens.length) return send(res, 200, { query: q, entries: [], topics: [], results: [], hint: '查询里没有实义关键词。' })
           const queryText = String(q).trim().toLowerCase()
           const retrievalCfg = readRetrievalConfig()
-          const allEntries = readEntries()
-          const allTopics = listTopics()
+          const { entries:allEntries, topics:allTopics } = visibleStore()
           const idf = makeIdf(tokens, allEntries, allTopics, alias)
           const entryHits = []
           for (const e of allEntries) {
@@ -6184,17 +6780,22 @@ function setupRoutes(webServer, publishSection) {
         }
         if (req.method === 'PUT' && pathname === '/memory/api/l1') {
           const body = await readBody(req)
-          fs.writeFileSync(L1_PATH, body, 'utf8')
+          const expected = req.headers['if-match']
+          withEntriesLock(() => {
+            if (expected !== digest(store.read(L1_PATH))) throw conflict('摘要已变更，请重新载入后核对')
+            store.write(L1_PATH,body)
+          })
           publishSection()
-          return send(res, 200, { ok: true })
+          return send(res, 200, { ok: true, fingerprint:digest(body) })
         }
         if (req.method === 'POST' && pathname === '/memory/api/entries') {
           const body = JSON.parse((await readBody(req)) || '{}')
-          if (!body.text) return send(res, 400, { error: 'text required' })
+          if (typeof body.text !== 'string' || !body.text.trim() || body.text.length > MAX_ENTRY_CHARS || (body.routes && (!Array.isArray(body.routes) || body.routes.some(r => typeof r !== 'string')))) return send(res,400,{error:'Invalid text or routes'})
           const at = new Date().toISOString()
           const entry = {
             id: 'mem_' + crypto.randomUUID(),
             text: String(body.text).slice(0, MAX_ENTRY_CHARS),
+            ...factKeys(body),
             kind: body.kind ?? 'fact',
             scope: body.scope ?? '个人',
             provenance: 'stated',
@@ -6205,22 +6806,24 @@ function setupRoutes(webServer, publishSection) {
             created_at: at,
             updated_at: at,
           }
-          appendEntry(entry)
-          return send(res, 200, entry)
+          entry.routes = body.routes || []
+          if (body.project) entry.project = body.project
+          const result = admitFact(entry,body.request_id || req.headers['idempotency-key'])
+          return send(res, 200, { ...entry, ...result })
         }
         if (req.method === 'PATCH' && pathname === '/memory/api/entries') {
           const id = url.searchParams.get('id')
           if (!id) return send(res, 400, { error: 'id required' })
           const payload = JSON.parse((await readBody(req)) || '{}')
-          if (!payload.text) return send(res, 400, { error: 'text required' })
+          if (typeof payload.text !== 'string' || !payload.text.trim() || payload.text.length > MAX_ENTRY_CHARS) return send(res,400,{error:'Invalid text'})
           const cur = readEntries().find((e) => e.id === id)
           if (!cur) return send(res, 404, { error: 'not found' })
-          appendEntry({
-            ...cur,
+          updateEntries([{
+            id,
             text: String(payload.text).slice(0, MAX_ENTRY_CHARS),
             locked: true,
             updated_at: new Date().toISOString(),
-          })
+          }])
           return send(res, 200, { ok: true, id })
         }
         if (req.method === 'DELETE' && pathname === '/memory/api/entries') {
@@ -6232,13 +6835,15 @@ function setupRoutes(webServer, publishSection) {
         }
         if (req.method === 'GET' && pathname === '/memory/api/export') {
           const scope = url.searchParams.get('scope') === 'full' ? 'full' : 'lite'
-          const bundle = {
+          const bundle = store.snapshot(() => ({
+            consolidationOps:[...operations()],
             app: 'dsh-memory',
             schemaVersion: 1,
             scope,
             exportedAt: new Date().toISOString(),
             l1: fs.readFileSync(L1_PATH, 'utf8'),
             ...(fs.existsSync(ROUTE_INDEX_PATH) ? { routeIndex: fs.readFileSync(ROUTE_INDEX_PATH, 'utf8') } : {}),
+            entryHistory:store.read(ENTRIES_PATH),
             entries: readEntries(),
             topics: listTopics(true).map((t) => ({
               id: t.id,
@@ -6249,7 +6854,7 @@ function setupRoutes(webServer, publishSection) {
               updated_at: t.updated_at,
               body: t.body,
             })),
-          }
+          }))
           if (scope === 'full') {
             // 完整版：带上 journal / reminders / archive / 配置，用于整机迁移。
             bundle.journal = { files: readDirBundle(JOURNAL_DIR) }
@@ -6323,7 +6928,7 @@ function setupRoutes(webServer, publishSection) {
           try { bundle = validateBundle(b) } catch (err) {
             return send(res, 400, { error: err.message })
           }
-          const backup = withEntriesLock(() => importBundle(bundle))
+          const backup = store.importData(bundle)
           const entryCount = bundle.entries.length
           publishSection()
           return send(res, 200, {
@@ -6342,20 +6947,28 @@ function setupRoutes(webServer, publishSection) {
             const t = readTopic(id)
             return t ? send(res, 200, t) : send(res, 404, { error: 'not found' })
           }
-          return send(res, 200, { topics: listTopics().map(({ body, ...rest }) => rest) })
+          return send(res, 200, { topics: visibleStore().topics.map(({ body, ...rest }) => rest) })
         }
         if (req.method === 'PUT' && pathname === '/memory/api/topics') {
           const id = url.searchParams.get('id')
           const t = id ? readTopic(id) : null
           if (!t) return send(res, 404, { error: 'not found' })
           const body = await readBody(req)
-          writeTopic({ id, title: t.title, scope: t.scope, body })
+          withEntriesLock(() => {
+            const current = readTopic(id)
+            const expected = req.headers['if-match']
+            if (!current || (expected !== undefined && String(current.revision) !== expected)) throw conflict('专题卡已变更，请重新载入')
+            updateTopicBody(id,body)
+          })
           return send(res, 200, { ok: true })
         }
+        if (pathname === '/memory/api/review' && req.method === 'GET') { const v = visibleStore(); return send(res,200,{topics:v.allTopics.filter(c => c.status === 'review'), conflicts:v.conflicts||[]}) }
+        if (pathname === '/memory/api/sources' && req.method === 'GET') return send(res,200,relations.details(url.searchParams.get('id')))
+        if (pathname === '/memory/api/consolidate' && req.method === 'POST') return send(res,200,consolidate(JSON.parse(await readBody(req))))
         return send(res, 404, { error: 'not found' })
       } catch (err) {
         log('api error:', String(err && err.message))
-        return send(res, err.statusCode === 413 ? 413 : 500, { error: String(err && err.message) })
+        return send(res, err.statusCode || 500, { error: String(err && err.message) })
       }
     },
   })

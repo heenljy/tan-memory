@@ -41,7 +41,7 @@ const joined = rest.join(' ')
 const tools = []
 // mcp / hook 都不在这里挂载：它们各自的适配器自己会 import 引擎。
 // 这里再 mount 一次只会多建一遍目录、多注册一份工具。
-if (command !== 'mcp' && command !== 'hook') {
+if (['search','get','add','forget','stats','route','sync','l1'].includes(command)) {
   mount(
     {
       systemPrompt: { section: () => () => {} },

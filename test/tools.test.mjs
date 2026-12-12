@@ -7,12 +7,13 @@ const home = makeStore()
 const E = await loadEngine(home)
 const host = fakeHost(E, home)
 
-test('注册 16 个工具', () => {
+test('注册 17 个工具', () => {
   const names = host.tools.map((tool) => tool.name).sort()
   assert.deepEqual(names, [
     'journal_recall',
     'journal_write',
     'memory_add',
+    'memory_consolidate',
     'memory_forget',
     'memory_get',
     'memory_group',
@@ -45,9 +46,9 @@ test('注册日志逐项对应当前宿主实际收到的工具', (t) => {
   }
 })
 
-test('四段注入：L1(200) / 路由(201) / 节奏(202) / 收束(203)', () => {
+test('三段注入，无收束提醒', () => {
   const names = host.sections.map((section) => section.name + '@' + section.order)
-  assert.deepEqual(names, ['memory:l1@200', 'memory:route@201', 'memory:cadence@202', 'memory:consolidate@203'])
+  assert.deepEqual(names, ['memory:l1@200', 'memory:route@201', 'memory:cadence@202'])
   // L1 的 text 是函数（每轮现算会话头 + 「最近收尾」），旧版是预拼好的字符串。
   const l1 = host.sections[0].text
   const text = typeof l1 === 'function' ? l1({ agent: { id: 'session-test-0001' } }) : l1
@@ -55,8 +56,6 @@ test('四段注入：L1(200) / 路由(201) / 节奏(202) / 收束(203)', () => {
   // 节奏段平时零注入：没到阈值就该是空串，不能变成每轮一句废话。
   const cadence = host.sections[2].text
   assert.equal(cadence({ agent: { id: 'session-fresh-cadence' } }), '')
-  // 收束段同理：组内没攒够就是空串。
-  assert.equal(host.sections[3].text(), '')
 })
 
 test('add → search → get 全链路', async () => {

@@ -47,7 +47,7 @@ test('tools/list 返回标准 JSON Schema', async () => {
     { jsonrpc: '2.0', id: 2, method: 'tools/list' },
   ])
   const listed = lines.find((line) => line.id === 2).result.tools
-  assert.equal(listed.length, 16)
+  assert.equal(listed.length, 17)
   const search = listed.find((tool) => tool.name === 'memory_search')
   assert.equal(search.inputSchema.type, 'object')
   assert.equal(search.inputSchema.properties.query.type, 'string')

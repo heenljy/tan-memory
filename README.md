@@ -1,5 +1,7 @@
 # tan-memory
 
+本目录为 **0.5.0**（含自动归并）。[独立试用、升级旧库与归并操作](docs/UPGRADE-0.5.0.md)
+
 **中文** | [English](README.en.md)
 
 [![tan-memory MCP server](https://glama.ai/mcp/servers/heenljy/tan-memory/badges/score.svg)](https://glama.ai/mcp/servers/heenljy/tan-memory) [![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/heenljy/tan-memory) [![Tan Memory MCP on mcprush](https://mcprush.com/badge/tan-memory-mcp/compact.svg)](https://mcprush.com/to/tan-memory-mcp?ref=badge)
@@ -18,6 +20,16 @@ Agent 记住的每一条，都能追回它是在哪句话里说的：会话原�
 > **许可** · [GNU AGPL-3.0](LICENSE)（`AGPL-3.0-only`）。个人与企业均可自由使用、修改和分发，**包括商业用途**；如需把本项目嵌入闭源产品且不愿承担 AGPL 的源码义务，可申请[商业授权](#商业授权)。
 
 [一个补不上的边界](#一个补不上的边界) · [为什么用](#为什么用-tan-memory) · [工作原理](#工作原理) · [检索与注入](#检索与注入) · [接入与快速开始](#接入与快速开始) · [技术参考](#技术参考) · [已知限制](#已知限制) · [将来](#将来) · [排查手册](docs/TROUBLESHOOTING.md) · [Claude Code 自动注入](docs/claude-code.md) · [ChatGPT / 远程接入](docs/chatgpt.md)
+
+## 版本检查
+
+启动时异步读一次 `update.json`（jsDelivr），比较包版本；有新版就在日志里记一行
+`update available: <name> <current> -> <latest>`，并把结果挂到
+`globalThis.__tanMemoryUpdate` 供管理页/诊断读取。
+
+- **只提示，不升级**。Android 靠侧载 tgz、桌面靠 `dsh plugin add`，跨渠道自动升级容易装坏。
+- **每天最多一次**，失败静默——网络问题不影响记忆本身。
+- 端点可用 `TAN_MEMORY_UPDATE_FEED` 覆盖。
 
 ## 一个补不上的边界
 
@@ -427,7 +439,7 @@ memory/
 npm test
 ```
 
-部分宿主适配用例需要相应依赖；请以测试输出为准。
+测试数量与通过情况以 CI 为准。需要 Git 的环境才能完整跑通「打包时间戳」相关用例。
 
 | 设计选择 | 集成时需要考虑 |
 | --- | --- |
