@@ -386,9 +386,17 @@ function writeTopicLocked({ id, title, scope, body, created_at, updated_at, rout
   const nextRoutes = Array.isArray(routes) && routes.length ? routes : parseRoutes(meta.get('routes'))
   if (nextRoutes.length) meta.set('routes', '[' + nextRoutes.join(', ') + ']')
   // 触发词合并不覆盖：补词是常事，覆盖会把之前攒的丢掉。
-  const incomingStrong = Array.isArray(strongWords)
-    ? strongWords.map((w) => String(w == null ? '' : w).trim()).filter(Boolean)
-    : []
+  const incomingStrong = []
+  for (const value of Array.isArray(strongWords) ? strongWords : []) {
+    const word = String(value ?? '').trim()
+    if (!word) continue
+    if (!/[\r\n]/.test(word)) { incomingStrong.push(word); continue }
+    const parts = word.split(/[\r\n]+/).map(x => x.trim()).filter(Boolean)
+    if (parts.some(x => /^---$|^[^:：]+[:：]|[,\[\]]/u.test(x))) {
+      throw Object.assign(new Error('Ambiguous multiline strong word'), {code:'CARD_WORD',statusCode:422})
+    }
+    incomingStrong.push(...parts)
+  }
   const nextStrong = incomingStrong.length
     ? [...new Set([...parseRoutes(meta.get('strong_words')), ...incomingStrong])]
     : parseRoutes(meta.get('strong_words'))
