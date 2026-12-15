@@ -89,6 +89,11 @@ resolveStorePaths()
  */
 export function setHome(nextHome, opts = {}) {
   EXPLICIT_HOME = expandHome(nextHome)
+  if (HOME !== (EXPLICIT_HOME || BASE_HOME)) {
+    routePending.clear()
+    routeStickyMap.clear()
+    routeCooldownMap.clear()
+  }
   HOME = EXPLICIT_HOME || BASE_HOME
   resolveStorePaths()
   if (opts.sessionsDir) SESSIONS_DIR = String(opts.sessionsDir)
@@ -3502,8 +3507,55 @@ function routeComposeFallback(hit, maxChars = 200) {
   return routeTruncate(out, maxChars)
 }
 
-/** 拼注入文本：标题行 + 摘要 + 命中小节；默认硬上限 800 字，可由预算动态传入。 */
+// 只在已选中的证据里压缩。最小单位是一整句或一整行，不能把数值或限定条件截断。
+// 优先命中章节及含命中词的事实句；装饰只有在不挤占证据时才添加。
+function routeCompact(hit, evidence, max, label) {
+  if (!evidence || max < 1) return { text: '', evidence: '' }
+  if ([...evidence].length > max) {
+    const scoreTerms = s => {
+      const hay = s.toLowerCase()
+      return hit.hits.reduce((n, term) =>
+        n + (routeTermHit(hay, term, true) ? Math.min(6, term.length) : 0), 0)
+    }
+    let heading = 0
+    const candidates = []
+    for (const line of evidence.split('\n')) {
+      if (/^「.+」$/.test(line)) {
+        heading = 1 + scoreTerms(line)
+        continue
+      }
+      for (const part of line.split(/(?<=[。！？!?])|(?<=\.)\s+/u)) {
+        const sentence = part.trim()
+        if (!sentence || /…$/.test(sentence)) continue
+        const terms = scoreTerms(sentence)
+        const fact = /[0-9:=：是为為]/.test(sentence)
+        const score = heading + Math.min(6, terms) + (fact ? (terms || heading ? 6 : 2) : 0)
+        candidates.push({ sentence, score, index: candidates.length, size: [...sentence].length })
+      }
+    }
+    // 先留最相关的完整事实；它放不下时不拿无关短句填空。其余按原顺序呈现。
+    candidates.sort((a, b) => b.score - a.score || Number(a.size > max) - Number(b.size > max))
+    const selected = []
+    let room = max
+    for (const item of candidates) {
+      if (item.size > room && !selected.length) break
+      if (item.size > room || (selected.length && (!item.score || item.score < candidates[0].score / 2))) continue
+      selected.push(item)
+      room -= item.size + 1
+    }
+    evidence = selected.sort((a, b) => a.index - b.index).map(x => x.sentence).join('\n')
+  }
+  if (!evidence) return { text: '', evidence: '' }
+  const prefix = '【' + label + '·' + hit.card.id + '】\n'
+  return { text: [...(prefix + evidence)].length <= max ? prefix + evidence : evidence, evidence }
+}
+
+/** 拼注入文本：标题行 + 摘要 + 命中小节；默认硬上限 800 字。 */
 function routeCompose(hit, maxChars = ROUTE_MAX_CHARS) {
+  return routeRender(hit, maxChars).text
+}
+
+function routeRender(hit, maxChars) {
   const max = Math.max(1, Math.floor(Number(maxChars) || ROUTE_MAX_CHARS))
   const body = String(hit.card.body || '')
   const sections = routeSections(body)
@@ -3524,9 +3576,10 @@ function routeCompose(hit, maxChars = ROUTE_MAX_CHARS) {
     '- ' + hit.domain + ' / ' + hit.topic + ' / ' + (hit.card.title || hit.card.id) + '｜卡 ' + hit.card.id
   const foot =
     '（以上为本轮自动注入的卡摘要，可直接使用；需要更多细节再 memory_get "' + hit.card.id + '"。）'
-  const budget = max - [...head].length - [...foot].length - 6
-  const text = head + '\n\n' + routeTruncate(parts.join('\n\n'), Math.max(20, budget)) + '\n\n' + foot
-  return routeTruncate(text, max)
+  const evidence = parts.join('\n\n')
+  const text = head + '\n\n' + evidence + '\n\n' + foot
+  if ([...text].length <= max) return { text, evidence }
+  return routeCompact(hit, evidence, max, '专题')
 }
 
 // ── journal 流水账：回指时补扫最近收尾（跨窗口连续性） ──────────────
@@ -4130,14 +4183,20 @@ function routeCooldownHit(agentId, cardId, turn, cfg) {
   const n = routeCooldownTurns(cfg)
   if (!n) return false
   const t = Number(turn)
-  const last = routeCooldownMap.get(routeStickyKey(agentId, cardId))
+  const last = routeCooldownMap.get(agentId)?.get(cardId)
   if (!Number.isFinite(t) || last === undefined) return false
   const diff = t - last
   return diff > 0 && diff < n
 }
-function routeMarkFired(agentId, cardId, turn) {
+function routeMarkCooldown(agentId, cardId, turn) {
   const t = Number(turn)
-  if (Number.isFinite(t)) routeCooldownMap.set(routeStickyKey(agentId, cardId), t)
+  if (Number.isFinite(t)) {
+    if (!routeCooldownMap.has(agentId)) routeCooldownMap.set(agentId, new Map())
+    routeCooldownMap.get(agentId).set(cardId, t)
+  }
+}
+function routeMarkFired(agentId, cardId, turn) {
+  routeMarkCooldown(agentId, cardId, turn)
   // 顺便记下最近一张真正被选中的卡：路由段在 IIFE 里判定，外层只能靠这个变量知道是谁，
   // 用于触发率流水（见 logRouteHit）。
   lastRouteCardId = String(cardId || '')
@@ -4228,64 +4287,43 @@ function routeHitStats(limit = 50) {
   }
 }
 
-// sticky：命中后保持 N 轮。key = agentId|cardId；每个 agent 只保留 1 张。
-// 与 cooldown 不同，sticky 按会话隔离（chat/work 不互相保持）；重启即清空。
+// 每个窗口只保留一次真实命中的正文，保持不续期。冷却按窗口、卡分别记录。
 const routeStickyMap = new Map()
-const MIN_STICKY_CHARS = 200
+const STICKY_MAX_CHARS = 200
 
 function routeStickyTurns(cfg) {
   const n = Number(routeOption(cfg, 'routeSticky', 2))
   return Number.isFinite(n) && n >= 0 ? n : 2
 }
-function routeStickyKey(agentId, cardId) {
-  return String(agentId) + '|' + String(cardId)
-}
-function routeStickyGet(agentId) {
-  const prefix = String(agentId) + '|'
-  for (const [key, value] of routeStickyMap) if (key.startsWith(prefix) && store.snapshot(() => { const card = readTopic(value.cardId); return card && card.revision === value.hit.card.revision && routeCardUsable(card,'') })) return value
-  return null
-}
 function routeStickyClear(agentId, reason) {
-  const prefix = String(agentId) + '|'
-  for (const [key, value] of [...routeStickyMap]) {
-    if (!key.startsWith(prefix)) continue
-    routeStickyMap.delete(key)
-    if (reason === 'expire') log('route: sticky expire card=' + value.cardId + ' untilTurn=' + value.untilTurn)
-    else if (reason === 'replace') log('route: sticky replace old=' + value.cardId)
-    else if (reason === 'not_keywords') log('route: sticky clear not_keywords card=' + value.cardId)
-  }
+  const sticky = routeStickyMap.get(agentId)
+  if (!sticky) return
+  routeStickyMap.delete(agentId)
+  log('route: sticky clear ' + reason + ' card=' + sticky.cardId)
 }
-/** 全局否定：清掉所有 agent 的 sticky（范围是全局意图，不看 topic、不看会话）。 */
-function routeStickyClearAll(reason) {
-  for (const [key, value] of [...routeStickyMap]) {
-    routeStickyMap.delete(key)
-    if (reason === 'global_not_keys') log('route: sticky clear global_not_keys card=' + value.cardId)
-  }
-}
-function routeStickySet(agentId, hit, turn, cfg) {
-  const n = routeStickyTurns(cfg)
-  if (!n) {
-    routeStickyClear(agentId, 'off')
+function routeStickySet(agentId, hit, turn, cfg, evidence) {
+  const n = routeStickyTurns(cfg), t = Number(turn)
+  if (!n || !Number.isFinite(t) || !evidence) {
+    routeStickyClear(agentId, 'empty')
     return
   }
-  const t = Number(turn)
-  if (!Number.isFinite(t)) return
-  const existing = routeStickyGet(agentId)
-  if (existing && existing.cardId === hit.card.id && Number(existing.atTurn) === t) return
-  routeStickyClear(agentId, 'replace')
-  routeStickyMap.set(routeStickyKey(agentId, hit.card.id), {
-    untilTurn: t + n,
-    topicId: hit.topic,
-    domain: hit.domain,
-    cardId: hit.card.id,
-    atTurn: t,
-    hit,
-  })
-  log('route: sticky set card=' + hit.card.id + ' turn=' + t + ' until=' + (t + n))
+  routeStickyMap.set(agentId, { cardId: hit.card.id, atTurn: t, untilTurn: t + n, hit, evidence })
 }
-function routeStickyExpired(sticky, turn) {
-  const t = Number(turn)
-  return Number.isFinite(t) && t > sticky.untilTurn
+
+// 手改 Markdown 可能没有递增 revision。每次持有及最终组装时都检查正文和资格。
+// 更正只刷新同卡证据，不延长原定期限，也不把旧值和新值拼在一起。
+function routeStickyRefresh(agentId, sticky, current) {
+  if (!activeCard(current) || !routeCardUsable(current, '') || current.title !== sticky.hit.card.title) {
+    routeCooldownMap.get(agentId)?.delete(sticky.cardId)
+    routeStickyClear(agentId, 'inactive')
+    return false
+  }
+  const old = sticky.hit.card
+  if (old.revision !== current.revision || old.body !== current.body) {
+    sticky.hit = { ...sticky.hit, card: current }
+    if (old.body !== current.body) sticky.evidence = routeRender(sticky.hit, ROUTE_MAX_CHARS).evidence
+  }
+  return true
 }
 
 /**
@@ -4293,19 +4331,17 @@ function routeStickyExpired(sticky, turn) {
  * 为什么要：sticky 只按 turn 数过期，话题早换了它还挂着，于是「上一轮那张卡的后续」
  * 会被上一轮的无关卡占位。这里检查当前消息和这张卡还有没有词面关系，
  * 没有就提前释放，让路由重新判断。
- * 拿不到卡时返回 true（不拦）——宁可按老逻辑粘着，也别因为数据问题误杀。
+ * 未通过可用性检查的卡不会续用。
  */
 function routeStickyTopicAlive(sticky, text) {
   const card = sticky && sticky.hit && sticky.hit.card
-  if (!card) return true
+  if (!card) return false
   const hay = String(text || '').toLowerCase()
-  if (!hay) return true
-  // 指代 / 承接词：说明话题还在延续，不做词面判断（「那段呢」「继续」「第二条」）
-  const plain = String(text || '').replace(/[\s\p{P}\p{S}]/gu, '')
-  // 只认「句首」的指代/承接词：「那段呢」是承接；句中的「那」是定语（如「甲的那一头」），
-  // 不算承接——旧写法会把跨话题的卡也放行。
-  const head = plain.slice(0, 5)
-  if (/^(那|这|它|其|上面|前面|刚才|继续|接着|然后|后来)/.test(head) || /第[一二三]条/.test(plain)) return true
+  if (!hay) return false
+  // 泛指只放行短承接句，避免「那明天去哪里旅行」这样的新问题继承旧卡。
+  const plain = hay.replace(/[\s\p{P}\p{S}]/gu, '')
+  if (/^(?:那|这|這|它|其|上面|前面|刚才|剛才|继续|繼續|接着|接著|然后|然後|后来|後來|第[一二三]条)(?:段|个|個|条|條|部分|说|說|讲|講|怎么样|怎麼樣)?(?:的?[呢吗嗎])?$/.test(plain)) return true
+  if (/^(?:那|那它|它)?(?:现在|現在|目前|如今)(?:是|为|為)?(?:多少|几|幾|什么|什麼)?(?:了|呢|吗|嗎)?$/.test(plain)) return true
   const hints = routeCardHints(card)
   // 第一次命中时留下的证据词（可能是 route 级关键词），命中其一就算还在话题上
   const hitWords = Array.isArray(sticky.hit && sticky.hit.hits) ? sticky.hit.hits : []
@@ -4346,29 +4382,31 @@ function routeStickyExcluded(sticky, userText, cfg) {
   }
   return false
 }
-/** sticky 精简版：卡号 + 摘要，≤200 字，段头标「保持：上一轮已注入」。 */
-function routeComposeSticky(sticky, maxChars = MIN_STICKY_CHARS) {
-  const hit = sticky.hit || {}
-  const body = String((hit.card && hit.card.body) || '')
-  const summary = routeSections(body).find((s) => s.name === '摘要')
-  const text = String((summary && summary.text) || body).trim()
-  const head =
-    '## 记忆专题命中（保持：上一轮已注入）\n' +
-    '- ' + (hit.domain || '') + ' / ' + (hit.topic || '') + ' / ' + ((hit.card && (hit.card.title || hit.card.id)) || sticky.cardId) + '｜卡 ' + sticky.cardId
-  const foot = '（sticky 保持：上一轮已注入的精简版；需要全文用 memory_get "' + sticky.cardId + '"。turn ' + sticky.atTurn + '→' + sticky.untilTurn + '）'
-  const budget = maxChars - [...head].length - [...foot].length - 6
-  const out = head + '\n\n' + routeTruncate(text, Math.max(20, budget)) + '\n\n' + foot
-  return routeTruncate(out, maxChars)
+function routeComposeSticky(sticky, max = STICKY_MAX_CHARS) {
+  return routeCompact(sticky.hit, sticky.evidence, Math.min(max, STICKY_MAX_CHARS), '保持')
 }
 
-function routeRememberClaim(agentId, message, turn) {
+function routeForgetWindow(key) {
+  routePending.delete(key)
+  routeStickyMap.delete(key)
+  routeCooldownMap.delete(key)
+}
+
+function routeSession(ctx) {
+  return ctx?.session?.id ?? ctx?.sessionId ?? ctx?.agent?.sessionId
+}
+
+function routeRememberClaim(agentId, message, turn, session) {
   if (!agentId || !message || message.role !== 'user') return
   const key = String(agentId)
-  const prev = routePending.get(key)
-  const sameTurn = prev !== undefined && String(prev.turn) === String(turn)
-  // 新一轮的第一条 claim 先作废旧轮缓存：即使这条不参与路由（图片、非 user 来源、
-  // subagent/goal 续轮），也必须是「零注入」，不能把上一轮的卡再注一遍。
-  if (!sameTurn) routePending.delete(key)
+  let prev = routePending.get(key)
+  if (prev && (prev.session !== session || Number(turn) < Number(prev.turn) ||
+      Date.now() - prev.at > ROUTE_PENDING_TTL_MS)) {
+    routeForgetWindow(key)
+    prev = null
+  }
+  const sameTurn = prev && String(prev.turn) === String(turn)
+  if (!sameTurn && prev) routePending.set(key, { turn, session, at: Date.now(), text: '' })
   const source = message.source
   if (source && source.kind && source.kind !== 'user') return // 跳过系统/工具/运行时上下文的注入消息
   const blocks = Array.isArray(message.content) ? message.content : []
@@ -4378,12 +4416,12 @@ function routeRememberClaim(agentId, message, turn) {
     .join('\n')
     .trim()
   if (!text) return
-  if (routePending.size > ROUTE_PENDING_MAX) {
+  if (!prev && routePending.size >= ROUTE_PENDING_MAX) {
     // 只淘汰最旧的，别把别的 agent 正在组装的那一条一起清掉
     const oldest = routePending.keys().next().value
-    if (oldest !== undefined) routePending.delete(oldest)
+    if (oldest !== undefined) routeForgetWindow(oldest)
   }
-  routePending.set(key, { turn, text: sameTurn ? prev.text + '\n' + text : text, at: Date.now() })
+  routePending.set(key, { turn, session, text: sameTurn && prev.text ? prev.text + '\n' + text : text, at: Date.now() })
   // 走到这里说明是一条真实用户消息（非 user 来源、无文本的都已在上面 return），
   // 正好是「连续几条没写 journal」的计数点。
   cadenceBump(agentId, turn)
@@ -4618,7 +4656,7 @@ export function mount(host, opts = {}) {
     const entry = routePending.get(key)
     if (!entry) return null
     if (Date.now() - entry.at > ROUTE_PENDING_TTL_MS) {
-      routePending.delete(key)
+      routeForgetWindow(key)
       return null
     }
     return entry
@@ -4645,6 +4683,12 @@ export function mount(host, opts = {}) {
             if (!agentId) return ''
             const entry = takeRouteEntry(agentId)
             if (!entry || !entry.text) return ''
+            const session = routeSession(assemblyContext)
+            if (session != null && entry.session != null && session !== entry.session) return ''
+            if (assemblyContext.turn != null && String(assemblyContext.turn) !== String(entry.turn)) return ''
+            // 同轮可能重绘；否定、未命中不能沿用上一稿的 hit。
+            entry.hit = entry.sticky = entry.reminders = null
+            entry.fallback = false
             // 催办优先：用户点过名要催的事，一旦话题相关就先提一句。
             // 但催办回答「还差哪几步」，卡回答「这件事的来龙去脉」——两种信息不是一回事，
             // 所以命中催办后再跑一次 routeMatch，命中就追加一段卡摘要（≤400 字）。
@@ -4652,6 +4696,7 @@ export function mount(host, opts = {}) {
               const hits = reminderHits(entry.text)
               entry.reminders = hits
               if (hits.length) {
+                routeStickyClear(agentId, 'reminder')
                 lastRouteKind = 'reminder'
                 log('route: reminder hit ' + hits.map((h) => h.id).join(','))
                 const reminderText = reminderCompose(hits)
@@ -4677,18 +4722,18 @@ export function mount(host, opts = {}) {
             // 0) 全局否定：范围是全局意图，清所有 agent 的 sticky，本轮零注入，也不补扫。
             const globalBad = routeGlobalNegated(entry.text, cfg)
             if (globalBad) {
-              routeStickyClearAll('global_not_keys')
+              routeStickyMap.clear()
               log('route: skip global_not_keys hit=' + globalBad)
               lastRouteKind = 'miss'
               return ''
             }
-            const stickyOn = routeStickyTurns(cfg) > 0
-            let sticky = stickyOn ? routeStickyGet(agentId) : null
-            if (sticky) {
-              const current = readTopic(sticky.cardId)
-              if (activeCard(current)) sticky.hit = {...sticky.hit,card:current}
-              else { routeStickyClear(agentId,'inactive'); sticky=null }
+            let sticky = routeStickyMap.get(agentId)
+            if (sticky && (!routeStickyTurns(cfg) || !Number.isFinite(Number(entry.turn)) ||
+                Number(entry.turn) <= sticky.atTurn || Number(entry.turn) > sticky.untilTurn)) {
+              routeStickyClear(agentId, 'expire')
+              sticky = null
             }
+            if (sticky && !routeStickyRefresh(agentId, sticky, readTopic(sticky.cardId))) sticky = null
             let stickyClearedByNegative = false
 
             // 4) 负关键词清除优先：sticky 卡所在 topic 被否定 → 清 sticky，不注入 sticky。
@@ -4697,12 +4742,6 @@ export function mount(host, opts = {}) {
               sticky = null
               stickyClearedByNegative = true
             }
-            // 3) 过期：turn > untilTurn → 清除，继续走新命中/补扫。
-            if (sticky && routeStickyExpired(sticky, entry.turn)) {
-              routeStickyClear(agentId, 'expire')
-              sticky = null
-            }
-
             const hit = routeMatch(entry.text, agentId)
             if (!hit) {
               // 负关键词刚清掉 sticky：本轮不注入，也不拿补扫顶上来。
@@ -4724,7 +4763,7 @@ export function mount(host, opts = {}) {
                 lastRouteCardId = sticky.cardId
                 lastRouteKind = 'sticky'
                 log('route: sticky hold card=' + sticky.cardId + ' turn=' + entry.turn + ' until=' + sticky.untilTurn)
-                return routeComposeSticky(sticky, MIN_STICKY_CHARS)
+                return routeComposeSticky(sticky).text
               }
               // 7) 无 sticky 才补扫；补扫不设 sticky，避免把低置信卡黏住。
               const fb = routeFallbackMatch(entry.text, cfg)
@@ -4741,6 +4780,7 @@ export function mount(host, opts = {}) {
               return routeComposeFallback(fb)
             }
 
+            if (sticky && sticky.cardId !== hit.card.id) routeStickyClear(agentId, 'replace')
             if (routeCooldownHit(agentId, hit.card.id, entry.turn, cfg)) {
               log('route: skip cooldown ' + hit.card.id + ' turn=' + entry.turn)
               // 8) sticky 保持期间不因 cooldown 断片：同卡命中被 cooldown 拦下时，改走 sticky 保持。
@@ -4751,20 +4791,22 @@ export function mount(host, opts = {}) {
                 lastRouteCardId = sticky.cardId
                 lastRouteKind = 'sticky'
                 log('route: sticky hold card=' + sticky.cardId + ' turn=' + entry.turn + ' until=' + sticky.untilTurn + ' (cooldown)')
-                return routeComposeSticky(sticky, MIN_STICKY_CHARS)
+                return routeComposeSticky(sticky).text
               }
               lastRouteKind = 'miss'
               return ''
             }
 
             // 5) 新命中替换旧 sticky；1) 命中后设 untilTurn = 当前 turn + stickyTurns。
-            routeStickySet(agentId, hit, entry.turn, cfg)
+            // 无 assemble 的宿主以初稿为准，有 waterfall 时再以实际预算的结果覆盖。
+            const draft = routeRender(hit, ROUTE_MAX_CHARS)
+            routeStickySet(agentId, hit, entry.turn, cfg, draft.evidence)
             entry.hit = hit
             entry.fallback = false
             entry.sticky = null
             lastRouteKind = 'hit'
             routeMarkFired(agentId, hit.card.id, entry.turn)
-            return routeCompose(hit)
+            return draft.text
           } catch (err) {
             log('route: 注入失败，回退纯 L1', String(err && err.message))
             lastRouteKind = 'error'
@@ -4797,6 +4839,7 @@ export function mount(host, opts = {}) {
         payload && payload.agent && payload.agent.id,
         payload && payload.message,
         payload && payload.turn,
+        routeSession(payload),
       )
     } catch (err) {
       log('route: claim 记录失败', String(err && err.message))
@@ -4811,14 +4854,22 @@ export function mount(host, opts = {}) {
     try {
       const agentId = context && context.agent && context.agent.id
       if (!agentId) return out
-      const entry = routePending.get(String(agentId))
-      if (!entry) return out
+      const entry = takeRouteEntry(agentId)
       const routeSection = Array.isArray(out.sections) ? out.sections.find((s) => s.name === 'memory:route') : null
       if (!routeSection) {
         // 拿不到 assembly sections 时退化为 cap-only：保留 section 回调里已按 800 拼好的文本。
         log('route: budget cap-only (no assembly total)')
         return out
       }
+      const session = routeSession(context)
+      if (!entry?.text || (session != null && entry.session != null && session !== entry.session) ||
+          (context.turn != null && String(context.turn) !== String(entry.turn))) {
+        routeSection.text = ''
+        return out
+      }
+      // 出错时也不能把未复核的初稿（可能含旧值）送到宿主。
+      const before = [...String(routeSection.text)].length
+      routeSection.text = ''
       const cfg = readRetrievalConfig()
       const { capChars, ratio } = routeBudgetConfig(cfg)
       // 分母排除路由段自身，避免「预算取决于自己」；工具 schema 不在 sections 里，这里只算提示词段。
@@ -4827,7 +4878,7 @@ export function mount(host, opts = {}) {
         if (section.name === 'memory:route') continue
         rest += [...String(section.text || '')].length
       }
-      const dynamic = Math.min(capChars, Math.round(rest * ratio))
+      const dynamic = Math.min(Math.floor(capChars), Math.round(rest * ratio))
       if (entry.reminders?.length) {
         routeSection.text = dynamic > 0 ? routeTruncate(reminderCompose(entry.reminders), dynamic) : ''
         return out
@@ -4839,44 +4890,46 @@ export function mount(host, opts = {}) {
         if (recall) log('route: journal recall chars=' + [...recall].length)
         return out
       }
-      if (dynamic <= 0) {
-        routeSection.text = ''
-        log('route: budget total=' + rest + ' ratio=' + ratio + ' cap=' + capChars + ' -> 0 chars')
-        return out
+      if (entry.hit && !entry.fallback) {
+        // 初稿被丢弃时不能把它当成已投递的证据，也不能让冷却拦住下次重问。
+        routeStickyMap.delete(agentId)
+        routeCooldownMap.get(agentId)?.delete(entry.hit.card.id)
       }
+      if (dynamic <= 0) return out
       const pendingHit = entry.sticky?.hit || entry.hit
-      if (pendingHit?.card) {
-        const current = readTopic(pendingHit.card.id)
-        if (!activeCard(current)) { routeSection.text=''; return out }
-        pendingHit.card=current
-      }
-      const before = [...String(routeSection.text)].length
+      const current = readTopic(pendingHit.card.id)
       let nextText
       if (entry.sticky) {
-        // sticky 只吃剩余预算：动态预算不足 200 字就丢弃，不把半句摘要黏住。
-        const want = Math.min(MIN_STICKY_CHARS, dynamic)
-        if (want < MIN_STICKY_CHARS) {
-          routeSection.text = ''
-          log('route: sticky drop (budget) card=' + entry.sticky.cardId + ' dynamic=' + dynamic + ' need=' + MIN_STICKY_CHARS)
-          return out
-        }
-        nextText = routeComposeSticky(entry.sticky, want)
-      } else if (entry.fallback) {
-        // 低置信补扫固定 ≤200 字，预算再大也不放大它。
-        nextText = routeComposeFallback(entry.hit, Math.min(200, dynamic))
+        if (routeStickyMap.get(agentId) !== entry.sticky ||
+            !routeStickyRefresh(agentId, entry.sticky, current)) return out
+        const held = routeComposeSticky(entry.sticky, dynamic)
+        nextText = held.text
+        if (held.evidence) entry.sticky.evidence = held.evidence
       } else {
-        nextText = routeCompose(entry.hit, dynamic)
+        if (!activeCard(current) || !routeCardUsable(current, entry.text) ||
+            current.title !== pendingHit.card.title) return out
+        entry.hit = { ...pendingHit, card: current }
+        if (entry.fallback) {
+          nextText = routeComposeFallback(entry.hit, Math.min(200, dynamic))
+        } else {
+          const rendered = routeRender(entry.hit, dynamic)
+          nextText = rendered.text
+          if (rendered.evidence) {
+            routeStickySet(agentId, entry.hit, entry.turn, cfg, rendered.evidence)
+            routeMarkCooldown(agentId, current.id, entry.turn)
+          }
+        }
       }
       // 有专题命中：收尾只作附注（≤80 字），且要有回指词才加，避免每轮都挂。
       const note = journalNoteText(entry.text)
       if (note) {
         const room = dynamic - [...nextText].length
-        if (room > 12) nextText = nextText + '\n' + routeTruncate(note, room)
+        if (room > 12) nextText = nextText + '\n' + routeTruncate(note, room - 1)
       }
       routeSection.text = nextText
       log('route: budget total=' + rest + ' ratio=' + ratio + ' cap=' + capChars + ' -> ' + [...nextText].length + ' chars (was ' + before + ')')
     } catch (err) {
-      log('route: budget 失败，保留默认注入', String(err && err.message))
+      log('route: budget 失败', String(err && err.message))
     }
     return out
   }
