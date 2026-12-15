@@ -2,12 +2,16 @@
 
 本文件记录用户能感知的行为变化。
 
-## [0.5.1] - 未发布
+## [0.5.1] - 2026-12-15
 
 ### Fixed
 
-- 专题卡补词按行拆分。包含可能改写卡片头部的行时整次拒写，返回 `CARD_WORD`。
-- Sticky 复用本次命中实际送出的正文，在紧预算下优先保留完整证据句。重复提问、同卡更正和窗口切换都会在最终组装时核对当前卡片与会话。
+- 专题卡补词按行拆分；包含可能改写卡片头部的行时整次拒写，返回 `CARD_WORD`。
+  Multiline trigger words are split by line; if any line could rewrite the card header, the whole call is rejected with `CARD_WORD`.
+- Sticky 延续时只保留上一轮实际注入的正文，预算紧张时优先保留完整证据句。
+  Sticky keeps only the text actually injected in the previous turn and prefers complete evidence sentences when the budget is tight.
+- 重复提问、同一张卡更正，以及切换主题或窗口后，Sticky 不再沿用旧内容。
+  Sticky no longer reuses stale content after repeated questions, in-place edits to the same card, or topic or window switches.
 
 ## [0.5.0] - 2026-12-12
 
