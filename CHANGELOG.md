@@ -2,6 +2,17 @@
 
 本文件记录用户能感知的行为变化。
 
+## [0.5.2] - 2026-12-23
+
+### Fixed
+
+- 提醒清单改为原子写入：写入过程中进程退出不会清空已有提醒，重试后新旧提醒都在。
+  Reminder writes are now atomic: a process exit during a write no longer empties existing reminders, and a retry keeps both old and new entries.
+- 文件覆盖写改为原子写入：工作区覆盖写、会话归档、journal 索引重写及状态文件在写入中断时保留旧内容。
+  File overwrites are now atomic: workspace overwrites, session archive files, journal index rewrites and state files keep their previous content if a write is interrupted.
+- 原子写入会保留已有文件的权限位。
+  Atomic writes preserve the permissions of an existing file.
+
 ## [0.5.1] - 2026-12-15
 
 ### Fixed

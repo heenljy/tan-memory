@@ -196,7 +196,7 @@ function ensureStore() {
   withEntriesLock(() => {
     recoverImport()
     fs.mkdirSync(TOPICS_DIR, { recursive: true })
-    if (!fs.existsSync(L1_PATH)) fs.writeFileSync(L1_PATH, L1_TEMPLATE, 'utf8')
+    if (!fs.existsSync(L1_PATH)) atomicWrite(L1_PATH, L1_TEMPLATE)
     fs.closeSync(fs.openSync(ENTRIES_PATH, 'a'))
   })
 }
@@ -768,7 +768,7 @@ function lazyHealthCheck() {
       last_check_ts: Date.now(),
       issues: healthIssuesCache,
     })
-    fs.writeFileSync(healthStatePath(), JSON.stringify(merged, null, 2) + '\n', 'utf8')
+    atomicWrite(healthStatePath(), JSON.stringify(merged, null, 2) + '\n')
   } catch (err) {
     log('health: 状态档写入失败 ' + String(err && err.message))
   }
@@ -826,7 +826,7 @@ function ensureRollingSnapshot() {
       issues: state && Array.isArray(state.issues) ? state.issues : [],
       snapshot: { sig, ts: Date.now(), dir: name },
     })
-    fs.writeFileSync(healthStatePath(), JSON.stringify(next, null, 2) + '\n', 'utf8')
+    atomicWrite(healthStatePath(), JSON.stringify(next, null, 2) + '\n')
   } catch { /* ignore */ }
   log('snapshot: 已建自动快照 ' + name)
   return name
@@ -892,7 +892,7 @@ function restoreLegacyArchiveIndex(dir, files) {
     rows.push([id, marks.length || Number(meta.messages) || 0, content.length,
       meta.updated || marks.at(-1)?.ts || '', String(title).replace(/[\t\r\n]/g, ' ')].join('\t'))
   }
-  if (rows.length) fs.writeFileSync(path.join(dir, '_index.tsv'), rows.join('\n') + '\n', 'utf8')
+  if (rows.length) atomicWrite(path.join(dir, '_index.tsv'), rows.join('\n') + '\n')
 }
 
 function validateBundle(b) {
@@ -1849,7 +1849,7 @@ function syncSessions(force) {
       if (!force && prev && prev.mtime === st.mtimeMs && fs.existsSync(path.join(ARCHIVE_DIR, id + '.txt'))) { next[id] = prev; skipped += 1; continue }
       const doc = sessionToText(id, fs.readFileSync(file))
       if (!doc) { next[id] = { file, mtime: st.mtimeMs, updated: new Date().toISOString() }; continue }
-      fs.writeFileSync(path.join(ARCHIVE_DIR, id + '.txt'), doc.text, 'utf8')
+      atomicWrite(path.join(ARCHIVE_DIR, id + '.txt'), doc.text)
       next[id] = { file, mtime: st.mtimeMs, title: doc.title, updated: doc.updated, messages: doc.messages, chars: doc.text.length }
       synced += 1
     } catch (err) {
@@ -1890,8 +1890,8 @@ function syncSessions(force) {
   // 原条件多写了一个 !rows.has(id)，而第 1 步已把旧索引全部放进 rows，
   // 这个条件恒为 false，删除永不执行——文件删了、索引留着，越积越多孤儿行。
   for (const id of removedIds) rows.delete(id)
-  fs.writeFileSync(path.join(ARCHIVE_DIR, '_index.tsv'), [...rows.values()].join('\n') + '\n', 'utf8')
-  fs.writeFileSync(SYNC_MANIFEST, JSON.stringify(next, null, 1), 'utf8')
+  atomicWrite(path.join(ARCHIVE_DIR, '_index.tsv'), [...rows.values()].join('\n') + '\n')
+  atomicWrite(SYNC_MANIFEST, JSON.stringify(next, null, 1))
   DOC_CACHE.clear()
   DF_CACHE.df.clear()
   DF_CACHE.at = 0
@@ -1957,7 +1957,7 @@ function saveUnigram(idx) {
   // 指纹比对永远失效，每次同步都会把几百 KB 的位图重写一遍。
   const obj = { ids: idx.ids, sig: idx.sig || '', bits: {} }
   for (const [ch, bm] of idx.bits) obj.bits[ch] = Buffer.from(bm).toString('base64')
-  fs.writeFileSync(UNIGRAM_PATH(), JSON.stringify(obj), 'utf8')
+  atomicWrite(UNIGRAM_PATH(), JSON.stringify(obj))
 }
 
 function loadUnigram() {
@@ -2317,7 +2317,7 @@ function writeExtractionCandidates() {
   lines.push('## 高信息量句子（回写候选，需人工确认）')
   if (!recent.length) lines.push('（无）')
   for (const p of recent) lines.push('- [' + p.ts + '] ' + p.text + '\n  - 来源：' + p.id + ' #' + p.no)
-  fs.writeFileSync(path.join(DIR, 'extraction-candidates.md'), lines.join('\n'), 'utf8')
+  atomicWrite(path.join(DIR, 'extraction-candidates.md'), lines.join('\n'))
 }
 
 /** 自动快照：代码 + 记忆数据，保留最近 10 份 auto。 */
@@ -2336,7 +2336,7 @@ function snapshotStore(label) {
     cp(path.join(DIR, 'entities.json'), path.join(dir, 'entities.json'))
     let topics = 0
     for (const f of fs.readdirSync(TOPICS_DIR)) if (f.endsWith('.md')) { cp(path.join(TOPICS_DIR, f), path.join(dir, 'topics', f)); topics += 1 }
-    fs.writeFileSync(path.join(dir, 'MANIFEST'), 'auto snapshot ' + new Date().toISOString() + '\ntopics=' + topics + '\n', 'utf8')
+    atomicWrite(path.join(dir, 'MANIFEST'), 'auto snapshot ' + new Date().toISOString() + '\ntopics=' + topics + '\n')
     const autos = fs.readdirSync(backups).filter((n) => /-auto$/.test(n)).sort()
     for (const old of autos.slice(0, Math.max(0, autos.length - 10))) fs.rmSync(path.join(backups, old), { recursive: true, force: true })
     log('auto snapshot: ' + dir)
@@ -2394,7 +2394,7 @@ function archiveOldJournal(days = JOURNAL_ARCHIVE_DAYS) {
   } catch {
     /* 备份失败不阻塞归档，但已记日志 */
   }
-  fs.writeFileSync(JOURNAL_INDEX, keep.join('\n'))
+  atomicWrite(JOURNAL_INDEX, keep.join('\n'))
   journalCache.rows = null
   journalCache.key = ''
   log('journal archive: moved ' + move.length + ' entries older than ' + days + 'd')
@@ -2463,7 +2463,7 @@ function writeStats() {
     for (const e of entries) byScope[e.scope || '未标'] = (byScope[e.scope || '未标'] || 0) + 1
     const recent = entries.filter((e) => Date.parse(e.created_at || '') > Date.now() - 7 * 86400000).length
     const refs = entries.reduce((a, e) => a + (Number(e.refs) || 0), 0)
-    fs.writeFileSync(path.join(DIR, 'stats.json'), JSON.stringify({ generated: new Date().toISOString(), entries: entries.length, topics: topics.length, visible_entries:view.entries.length, visible_topics:view.topics.length, byScope, recent7d: recent, refs }, null, 2), 'utf8')
+    atomicWrite(path.join(DIR, 'stats.json'), JSON.stringify({ generated: new Date().toISOString(), entries: entries.length, topics: topics.length, visible_entries:view.entries.length, visible_topics:view.topics.length, byScope, recent7d: recent, refs }, null, 2))
   } catch { /* 忽略 */ }
 }
 
@@ -3766,7 +3766,7 @@ function readCadence() {
 
 function writeCadence(map) {
   try {
-    fs.writeFileSync(CADENCE_PATH, JSON.stringify(map), 'utf8')
+    atomicWrite(CADENCE_PATH, JSON.stringify(map))
   } catch (err) {
     log('cadence: 写计数失败（不影响主流程）', String(err && err.message))
   }
@@ -3963,7 +3963,7 @@ function reminderFormat(r) {
 
 function writeReminders(list) {
   const head = '# 催办\n\n> 只有用户明确要求「提醒我 / 催我」时才写这里。结了就删，不保留历史。\n\n'
-  fs.writeFileSync(REMINDERS_PATH, head + list.map(reminderFormat).join('\n') + (list.length ? '\n' : ''))
+  atomicWrite(REMINDERS_PATH, head + list.map(reminderFormat).join('\n') + (list.length ? '\n' : ''))
 }
 
 /** 用户消息命中某条催办的关键词时返回它——这是「相关话题」的判据。 */
@@ -4082,18 +4082,59 @@ function workspaceWrite(args) {
   const mode = String(args.mode || 'overwrite') === 'append' ? 'append' : 'overwrite'
   fs.mkdirSync(path.dirname(abs), { recursive: true })
   if (workspaceResolve(args.path) !== abs) throw new Error('workspace_write: 写入前路径已改变')
-  const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | (fs.constants.O_NOFOLLOW || 0)
-  const fd = fs.openSync(abs, flags | (mode === 'append' ? fs.constants.O_APPEND : 0))
+  if (mode === 'append') {
+    const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | (fs.constants.O_NOFOLLOW || 0)
+    const fd = fs.openSync(abs, flags | fs.constants.O_APPEND)
+    try {
+      const file = fs.fstatSync(fd, { bigint: true })
+      const target = fs.statSync(workspaceResolve(args.path), { bigint: true })
+      if (!file.isFile() || file.dev !== target.dev || file.ino !== target.ino) {
+        throw new Error('workspace_write: 文件已改变或并非常规文件')
+      }
+      fs.writeFileSync(fd, content)
+    } finally {
+      fs.closeSync(fd)
+    }
+    return { ok: true, path: abs, bytes, mode }
+  }
+  // overwrite：写同目录临时文件，fsync 后 rename 覆盖；崩溃时旧文件保持完整。
+  const before = fs.lstatSync(abs, { throwIfNoEntry: false })
+  if (before) {
+    if (!before.isFile()) throw new Error('workspace_write: 文件已改变或并非常规文件')
+    fs.accessSync(abs, fs.constants.W_OK)
+  }
+  const tmp = abs + '.' + crypto.randomUUID() + '.tmp'
+  let fd
   try {
-    const file = fs.fstatSync(fd, { bigint: true })
-    const target = fs.statSync(workspaceResolve(args.path), { bigint: true })
-    if (!file.isFile() || file.dev !== target.dev || file.ino !== target.ino) {
+    fd = fs.openSync(tmp, 'wx', before ? (before.mode & 0o7777) : 0o666)
+    if (before) {
+      try { fs.fchmodSync(fd, before.mode & 0o7777) } catch { /* 保留原权限位失败不拦写入 */ }
+    }
+    fs.writeFileSync(fd, content)
+    fs.fsyncSync(fd)
+    fs.closeSync(fd)
+    fd = undefined
+    if (workspaceResolve(args.path) !== abs) throw new Error('workspace_write: 写入前路径已改变')
+    const after = fs.lstatSync(abs, { throwIfNoEntry: false })
+    if (before) {
+      if (!after || !after.isFile() || after.dev !== before.dev || after.ino !== before.ino) {
+        throw new Error('workspace_write: 文件已改变或并非常规文件')
+      }
+    } else if (after) {
       throw new Error('workspace_write: 文件已改变或并非常规文件')
     }
-    if (mode === 'overwrite') fs.ftruncateSync(fd)
-    fs.writeFileSync(fd, content)
+    fs.renameSync(tmp, abs)
+    if (process.platform !== 'win32') {
+      try {
+        const parent = fs.openSync(path.dirname(abs), 'r')
+        try { fs.fsyncSync(parent) } finally { fs.closeSync(parent) }
+      } catch { /* 目录 fsync 失败不回滚已完成的 rename */ }
+    }
   } finally {
-    fs.closeSync(fd)
+    if (fd !== undefined) {
+      try { fs.closeSync(fd) } catch { /* ignore */ }
+    }
+    fs.rmSync(tmp, { force: true })
   }
   return { ok: true, path: abs, bytes, mode }
 }
@@ -6954,7 +6995,7 @@ function setupRoutes(webServer, publishSection) {
                 const stamp = now.getFullYear() + pad(now.getMonth() + 1) + pad(now.getDate()) +
                   '-' + pad(now.getHours()) + pad(now.getMinutes()) + pad(now.getSeconds())
                 const file = path.join(outDir, 'dsh-memory-' + stamp + '.json')
-                fs.writeFileSync(file, data, 'utf8')
+                atomicWrite(file, data)
                 log('export saved: ' + file + ' (' + Buffer.byteLength(data) + ' bytes)')
                 return send(res, 200, { ok: true, path: file, bytes: Buffer.byteLength(data) })
               } catch (err) {
@@ -7133,7 +7174,7 @@ function startFallbackServer(publishSection) {
     const { port } = server.address()
     const info = { owner, pid: process.pid, port, url: 'http://127.0.0.1:' + port + '/memory', startedAt: new Date().toISOString() }
     try {
-      fs.writeFileSync(SERVER_INFO_PATH, JSON.stringify(info, null, 2), 'utf8')
+      atomicWrite(SERVER_INFO_PATH, JSON.stringify(info, null, 2))
     } catch (err) {
       log('cannot write server.json: ' + String(err && err.message))
     }

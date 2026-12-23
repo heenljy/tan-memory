@@ -7,8 +7,9 @@
  * - 每天最多一次。失败静默——网络问题不该影响记忆本身。
  * - 端点用 jsDelivr（国内比 raw.githubusercontent.com 稳）；可被 TAN_MEMORY_UPDATE_FEED 覆盖。
  */
-import { readFile, writeFile } from 'node:fs/promises'
+import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { atomicWrite } from './store.js'
 
 const DEFAULT_FEED =
   'https://cdn.jsdelivr.net/gh/heenljy/tan-memory@main/update.json'
@@ -81,11 +82,9 @@ export async function checkForUpdate({ home, pkg, feed, timeout = 3000, force = 
     }
   }
 
-  await writeFile(
-    stateFile,
-    JSON.stringify({ lastCheck: Date.now(), result }, null, 2),
-    'utf8',
-  ).catch(() => {})
+  try {
+    atomicWrite(stateFile, JSON.stringify({ lastCheck: Date.now(), result }, null, 2))
+  } catch { /* 缓存写失败不影响主流程 */ }
 
   return result
 }

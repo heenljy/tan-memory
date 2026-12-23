@@ -11,9 +11,16 @@ export function conflict(message, retriable = false) {
 
 export function atomicWrite(file, text) {
   const tmp = file + '.' + crypto.randomUUID() + '.tmp'
+  let existing = null
+  try { existing = fs.statSync(file) } catch { existing = null }
   const fd = fs.openSync(tmp, 'wx')
   try {
-    try { fs.writeFileSync(fd, text); fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
+    try {
+      if (existing && existing.isFile()) {
+        try { fs.fchmodSync(fd, existing.mode & 0o7777) } catch { /* 保留原权限位失败不拦写入 */ }
+      }
+      fs.writeFileSync(fd, text); fs.fsyncSync(fd)
+    } finally { fs.closeSync(fd) }
     fs.renameSync(tmp, file)
     if (process.platform !== 'win32') {
       const parent = fs.openSync(path.dirname(file),'r')
